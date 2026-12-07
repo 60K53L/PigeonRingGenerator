@@ -902,17 +902,56 @@ public class PigeonRingGenerator
     }
 
     // Karakter Yolu Üretici: Türkçe harfleri (Ğ, Ş, Ç, İ, Ö, Ü) noktasız büyük harf boyutuna eşitleyen sağlam manifold glifler
+    private static void FitPathHeightToBaseChar(GraphicsPath gp, char baseChar, FontFamily ff, int style, float emSize, StringFormat sf)
+    {
+        if (gp == null || gp.PointCount == 0) return;
+        using (GraphicsPath gpBase = new GraphicsPath())
+        {
+            gpBase.AddString(baseChar.ToString(), ff, style, emSize, new PointF(0, 0), sf);
+            gpBase.Flatten(null, 0.20f);
+            RectangleF bBase = gpBase.GetBounds();
+            gp.Flatten(null, 0.20f);
+            RectangleF bCur = gp.GetBounds();
+            if (bBase.Height > 1f && bCur.Height > 1f)
+            {
+                float scaleY = bBase.Height / bCur.Height;
+                using (Matrix m = new Matrix())
+                {
+                    m.Translate(0f, bBase.Top);
+                    m.Scale(1f, scaleY);
+                    m.Translate(0f, -bCur.Top);
+                    gp.Transform(m);
+                }
+            }
+        }
+    }
+
     public static GraphicsPath CreateCharPath(char c, FontFamily ff, int style, float emSize, StringFormat sf, bool useTurkishFix = false)
     {
         GraphicsPath gp = new GraphicsPath();
 
-        // Her zaman önce fontun kendi glifi kullanılır (harf gövdesi tam boyda kalır, aksan fontun tasarımıdır).
-        // Aksanlar banda sığmazsa CompactAccents() yalnızca aksan bölgelerini basıklaştırır.
+        // Türkçe harf desteği kapalıysa fontun kendi doğal glifi ve doğal boyu kullanılır.
         gp.AddString(c.ToString(), ff, style, emSize, new PointF(0, 0), sf);
-        if (!useTurkishFix || gp.PointCount > 0)
+        if (!useTurkishFix)
             return gp;
 
-        // Font bu Türkçe harfi içermiyorsa: aşağıdaki yedek glifler
+        // Türkçe harf desteği AÇIKSA: Ğ->G, İ->I, Ö->O, Ü->U, Ş->S, Ç->C ile birebir aynı dikey boyda olmalı!
+        char baseMatch = '\0';
+        if (c == 'Ğ' || c == 'ğ') baseMatch = 'G';
+        else if (c == 'İ' || c == 'i') baseMatch = 'I';
+        else if (c == 'Ö' || c == 'ö') baseMatch = 'O';
+        else if (c == 'Ü' || c == 'ü') baseMatch = 'U';
+        else if (c == 'Ş' || c == 'ş') baseMatch = 'S';
+        else if (c == 'Ç' || c == 'ç') baseMatch = 'C';
+
+        if (gp.PointCount > 0)
+        {
+            if (baseMatch != '\0')
+                FitPathHeightToBaseChar(gp, baseMatch, ff, style, emSize, sf);
+            return gp;
+        }
+
+        // Font bu Türkçe harfi içermiyorsa: aşağıdaki yedek glifler (ve yine temel harf boyuna eşitlenir)
         gp.Reset();
 
         // 1. Ğ glifi: G gövdesine bağlı, boyutu bozmayan kompakt şapka
@@ -950,6 +989,7 @@ public class PigeonRingGenerator
             }
 
             gp.AddPolygon(attachedBreve);
+            FitPathHeightToBaseChar(gp, 'G', ff, style, emSize, sf);
             return gp;
         }
 
@@ -1252,6 +1292,7 @@ public class PigeonRingGenerator
                 new PointF(cx - 3.0f, cy + 4.5f)
             };
             gp.AddPolygon(cedilla);
+            FitPathHeightToBaseChar(gp, 'S', ff, style, emSize, sf);
             return gp;
         }
 
@@ -1276,6 +1317,7 @@ public class PigeonRingGenerator
                 new PointF(cx - 3.0f, cy + 4.5f)
             };
             gp.AddPolygon(cedilla);
+            FitPathHeightToBaseChar(gp, 'C', ff, style, emSize, sf);
             return gp;
         }
 
@@ -1381,7 +1423,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
     /// böler; her üçgen bütünüyle ya alttadır ya üstte. Alt yarı boyasız (parça extruder'ı = R1),
     /// üst yarı extruder 2 (R2) olarak boyanır. Sınır tam olarak orta düzlemdedir.
     /// </summary>
-    public static SolidMesh BuildTwoColorBody(SolidMesh ring, out List<string> paint)
+    public static SolidMesh BuildTwoColorBody(SolidMesh ring, out List<string> paint, string upperPaintCode = "8")
     {
         paint = new List<string>();
         SolidMesh m = new SolidMesh();
@@ -1413,7 +1455,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         Action<int, int, int, int> emit = (a1, b1, c1, sd) =>
         {
             m.AddTriangle(a1, b1, c1);
-            pl.Add(sd > 0 ? "8" : "");      // "8" = extruder 2 (R2); boş = parçanın extruder'ı (R1)
+            pl.Add(sd > 0 ? upperPaintCode : "");      // upperPaintCode = üst yarı extruder boyası; boş = parçanın extruder'ı
         };
 
         foreach (Tri t in ring.Triangles)
@@ -1502,6 +1544,43 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             mesh.AddTriangle(v1, v2, v3);
         }
         return mesh;
+    }
+
+    /// <summary>
+    /// BOS_KLIPS_9MM kilit bölgesinde (kanca ucu, karşılık ucu ve erkek topuz) lokal geçme toleransını artırır.
+    /// Yazı/menteşe bölgelerine ve mesh bütünlüğüne (OpenEdges == 0) dokunmaz.
+    /// </summary>
+    public static int RelaxClipLockGeometry(SolidMesh mesh, double factor = 1.0)
+    {
+        if (mesh == null || factor <= 0.0) return 0;
+        int moved = 0;
+        for (int i = 0; i < mesh.Vertices.Count; i++)
+        {
+            Vec3 v = mesh.Vertices[i];
+            double x = v.x, y = v.y;
+            double dx = 0.0, dy = 0.0;
+            if (x >= 4.00 && x <= 4.55 && y >= 4.18 && y <= 4.82)
+            {
+                double w = Math.Max(0.0, Math.Min(1.0, (4.55 - x) / 0.48));
+                dx += 0.06 * w * factor;
+            }
+            if (x >= 3.48 && x <= 3.82 && y >= 4.10 && y <= 5.05)
+            {
+                double w = Math.Max(0.0, Math.Min(1.0, (x - 3.48) / 0.32));
+                dx -= 0.06 * w * factor;
+            }
+            if (x >= 2.65 && x <= 3.40 && y >= 2.75 && y <= 3.25)
+            {
+                double w = Math.Max(0.0, Math.Min(1.0, (y - 2.75) / 0.42));
+                dy -= 0.06 * w * factor;
+            }
+            if (dx != 0.0 || dy != 0.0)
+            {
+                mesh.Vertices[i] = new Vec3(x + dx, y + dy, v.z);
+                moved++;
+            }
+        }
+        return moved;
     }
 
     public class RingSurfaceSampler
@@ -1980,7 +2059,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         double charGapWorld, double targetSpanDeg = 0, double boldnessWorld = 0.0, double maxAllowedSpanDeg = 252.0,
         double verticalStretch = 1.0, bool isCircularRing = false, double circularRadiusLocal = 4.50,
         double rootChamferWorld = 0.0, bool useTurkishFix = true, RingSurfaceSampler surfaceSampler = null,
-        double overhangChamferDeg = -1.0, bool autoSpread = false)
+        double overhangChamferDeg = -1.0, bool autoSpread = false, double maxAllowedBandMm = -1.0)
     {
         if (overhangChamferDeg < 0.0) overhangChamferDeg = DefaultOverhangChamferDeg;
         SolidMesh mesh = new SolidMesh();
@@ -2043,7 +2122,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
         // Bant sınırı: yazının toplam yüksekliği (Ç, İ, Ğ gibi aksanlar + kalınlık payı + sarkma pahı) sığmalı
         bool isSingleCentered = Math.Abs(centerZLocal) < 0.5;
-        double maxAllowedPhysicalH = isSingleCentered ? 7.60 : 4.00;
+        double maxAllowedPhysicalH = (maxAllowedBandMm > 0.5) ? maxAllowedBandMm : (isSingleCentered ? 7.60 : 4.00);
         double chamferAngle = (overhangChamferDeg > 0.0 && overhangChamferDeg < 89.0) ? overhangChamferDeg : 0.0;
         double chamferWorld = (chamferAngle > 0.0 && embossHeight > 1e-4) ? embossHeight / Math.Tan(chamferAngle * Math.PI / 180.0) : 0.0;
 
@@ -2096,9 +2175,8 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
         List<double> charOriginsX = new List<double>();
         double extraGapLocal = (charGapWorld != 0) ? (charGapWorld / scaleFactorWorld) : 0;
-        // Harfler arası asgari boşluk 0.65 mm; negatif "Harf aralığı" bu boşluğu da aynı miktarda azaltır
-        // (ör. -0.30 -> 0.35 mm). Çok negatif değerlerde harfler birbirine değebilir/binebilir.
-        double minClearanceLocal = (0.65 + Math.Min(0.0, charGapWorld)) / scaleFactorWorld;
+        // Harfler arası asgari güvenlik boşluğu 0.25 mm (tüm fontların kendi doğal aralığını korur); negatif değer daha da yaklaştırır
+        double minClearanceLocal = (0.25 + Math.Min(0.0, charGapWorld)) / scaleFactorWorld;
         double prevRightWithBoldness = double.MinValue;
         double minLeftLocal = double.MaxValue;
         double maxRightLocal = double.MinValue;
@@ -2802,8 +2880,8 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         public GeneratorMode Mode = GeneratorMode.IsimliKlips;
 
         // Üst Yazı Ayarları (İsimli / Marka)
-        public string TopText = "G.CIVAN";
-        public string BotText = "0506 938 19 49";
+        public string TopText = "";
+        public string BotText = "";
         public string FontTop = "Trebuchet MS";
         public string FontBot = "Trebuchet MS";
         public bool UseSoftG = false;
@@ -2850,10 +2928,18 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         public double EmbossMm = 0.20;
         public double EmbedMm = 0.60;
         public double OverhangChamferDeg = 0.0;
+        public double ModelHeightMm = 9.00;
         public string Material = "PLA";
-        public string SpeedProfile = "fast"; // "fast" (Hızlı Baskı) veya "slow" (Yavaş Baskı)
-        public string Color1Hex = "#FFFF00";
-        public string Color2Hex = "#FF0000";
+        public string SpeedProfile = "fast";
+        public bool NoBrim = false;
+        public double LayerHeight = 0.12; // "fast" (Hızlı Baskı) veya "slow" (Yavaş Baskı)
+        public string Color1Hex = "#EAB308";
+        public string Color2Hex = "#DC2626";
+        public string FlatBgColorHex = "#18181B";
+        public string FlatTextColorHex = "#FFFFFF";
+        public string DualBotColorHex = "#EAB308";
+        public string DualTopColorHex = "#DC2626";
+        public string DualTextColorHex = "CROSS";
         public string CreatedDate = "";
 
         public string ToJson()
@@ -2890,6 +2976,13 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 "  \"useSoftG\": {27},\n" +
                 "  \"seqLayerHeight\": {28:F2},\n" +
                 "  \"overhangChamferDeg\": {30:F1},\n" +
+                "  \"modelHeightMm\": {31:F2},\n" +
+                "  \"flatBgColorHex\": \"{32}\",\n" +
+                "  \"flatTextColorHex\": \"{33}\",\n" +
+                "  \"dualBotColorHex\": \"{34}\",\n" +
+                "  \"dualTopColorHex\": \"{35}\",\n" +
+                "  \"dualTextColorHex\": \"{36}\",\n" +
+                "  \"noBrim\": {37},\n" +
                 "  \"createdDate\": \"{29}\"\n" +
                 "}}",
                 Mode.ToString(),
@@ -2922,17 +3015,27 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 UseSoftG ? "true" : "false",
                 SeqLayerHeight,
                 EscapeJson(CreatedDate),
-                OverhangChamferDeg);
+                OverhangChamferDeg,
+                ModelHeightMm,
+                EscapeJson(FlatBgColorHex),
+                EscapeJson(FlatTextColorHex),
+                EscapeJson(DualBotColorHex),
+                EscapeJson(DualTopColorHex),
+                EscapeJson(DualTextColorHex),
+                NoBrim ? "true" : "false");
         }
 
         public string ToReportText(string fileName)
         {
+            double normH = NormalizeModelHeightMm(ModelHeightMm);
+            bool isDual = normH > 5.0;
+            double bandH = isDual ? normH * 0.5 : normH;
             StringBuilder sb = new StringBuilder();
             sb.AppendLine("============================================================");
             sb.AppendLine("🕊️ GÜVERCİN HALKASI ÜRETİM BİLGİLERİ VE AYAR RAPORU");
             sb.AppendLine("============================================================");
             sb.AppendLine(string.Format("Dosya Adı        : {0}", fileName));
-            sb.AppendLine(string.Format("Model Tipi       : {0}", Mode == GeneratorMode.SiraliKlips ? "SIRALI KLİPS (Çoklu Tabla)" : (Mode == GeneratorMode.MarkaTipi ? "MARKA TİPİ (Dairesel Halka)" : "İSİMLİ KLİPS")));
+            sb.AppendLine(string.Format("Model Tipi       : {0}", Mode == GeneratorMode.SiraliKlips ? (isDual ? "SIRALI KLİPS (Çoklu Tabla)" : "SIRALI KLİPS (Tek Tabla Düz)") : (Mode == GeneratorMode.MarkaTipi ? "MARKA TİPİ (Dairesel Halka)" : "İSİMLİ KLİPS")));
             sb.AppendLine(string.Format("Üretim Tarihi    : {0}", string.IsNullOrEmpty(CreatedDate) ? DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") : CreatedDate));
             sb.AppendLine(string.Format("Filament Malzeme : {0}", Material));
             sb.AppendLine(string.Format("Baskı Hız Profili : {0}", SpeedProfile == "fast" ? "HIZLI BASKI (50 / 80 / 300 mm/s)" : "YAVAŞ BASKI (18 / 30 / 45 mm/s)"));
@@ -2948,26 +3051,27 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Boşluk (Gap): {0:F2} mm", SeqCharGapMm));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Kalınlığı   : {0:F2} mm (Boldness)", SeqWidthScale));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Katman Yüksekliği: {0:F2} mm", SeqLayerHeight));
-                sb.AppendLine("Tabla 1 Düzeni   : Düz Siyah Gövde / Beyaz Yazı");
-                sb.AppendLine(string.Format("Tabla 2 Düzeni   : Çift Renk ({0} Alt / {1} Üst) / Siyah Yazı", Color1Hex, Color2Hex));
             }
             else
             {
-                sb.AppendLine(string.Format("[{0} - İSİM / MARKA]", Mode == GeneratorMode.MarkaTipi ? "ÜST BÖLÜM (MARKA / İSİM)" : "ÜST BÖLÜM - İSİM SOYİSİM"));
+                sb.AppendLine(string.Format("[{0}]", !isDual ? "TEK SATIR ORTALI YAZI" : (Mode == GeneratorMode.MarkaTipi ? "ÜST BÖLÜM (MARKA / İSİM)" : "ÜST BÖLÜM - İSİM SOYİSİM")));
                 sb.AppendLine(string.Format("Yazı             : {0}", TopText));
                 sb.AppendLine(string.Format("Yazı Tipi (Font) : {0}", FontTop));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Boyu        : {0:F2} mm (%{1:0} - 4.50 mm bant içinde)", TextHeightTopMm, (TextHeightTopMm / 4.50) * 100.0));
+                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Boyu        : {0:F2} mm (%{1:0} - {2:F2} mm bant içinde)", TextHeightTopMm, (TextHeightTopMm / bandH) * 100.0, bandH));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Dikey Boy        : %{0:0} (Esnetme / Yükseklik)", StretchTop));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Boşluk (Gap): {0:F2} mm", CharGapTopMm));
                 sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Kalınlığı   : {0:F2} mm (Boldness)", WidthScaleTop));
-                sb.AppendLine();
-                sb.AppendLine(string.Format("[{0} - TELEFON / SERİ NO]", Mode == GeneratorMode.MarkaTipi ? "ALT BÖLÜM (SERİ NO / TELEFON)" : "ALT BÖLÜM - TELEFON NUMARASI"));
-                sb.AppendLine(string.Format("Yazı             : {0}", BotText));
-                sb.AppendLine(string.Format("Yazı Tipi (Font) : {0}", FontBot));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Boyu        : {0:F2} mm (%{1:0} - 4.50 mm bant içinde)", TextHeightBotMm, (TextHeightBotMm / 4.50) * 100.0));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Dikey Boy        : %{0:0} (Esnetme / Yükseklik)", StretchBot));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Boşluk (Gap): {0:F2} mm", CharGapBotMm));
-                sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Kalınlığı   : {0:F2} mm (Boldness)", WidthScaleBot));
+                if (isDual)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine(string.Format("[{0}]", Mode == GeneratorMode.MarkaTipi ? "ALT BÖLÜM (SERİ NO / TELEFON)" : "ALT BÖLÜM - TELEFON NUMARASI"));
+                    sb.AppendLine(string.Format("Yazı             : {0}", BotText));
+                    sb.AppendLine(string.Format("Yazı Tipi (Font) : {0}", FontBot));
+                    sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Boyu        : {0:F2} mm (%{1:0} - {2:F2} mm bant içinde)", TextHeightBotMm, (TextHeightBotMm / bandH) * 100.0, bandH));
+                    sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Dikey Boy        : %{0:0} (Esnetme / Yükseklik)", StretchBot));
+                    sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Boşluk (Gap): {0:F2} mm", CharGapBotMm));
+                    sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Harf Kalınlığı   : {0:F2} mm (Boldness)", WidthScaleBot));
+                }
             }
 
             sb.AppendLine();
@@ -2979,11 +3083,20 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 : "Sarkma Pahı      : 0 derece (KAPALI)");
             sb.AppendLine("Kırlangıç Kilit  : 0.20 mm (Yazı kökü gövde içinde genişler - sökülmez)");
             sb.AppendLine(string.Format("Halka Tipi       : {0}", Mode == GeneratorMode.MarkaTipi ? "Marka Tipi Dairesel Halka (310° Yay, Arkada 50° Dikiş/Seam Boşluğu)" : "Klipsli Güvercin Halkası (252° Güvenli Yay)"));
-            sb.AppendLine("Toplam Halka Boyu: 9.00 mm (Tabla teması Z = 0.00 mm)");
+            sb.AppendLine(string.Format(CultureInfo.InvariantCulture, "Toplam Halka Boyu: {0:F2} mm (Tabla teması Z = 0.00 mm)", normH));
             sb.AppendLine();
             sb.AppendLine("[BASKI RENKLERİ]");
-            sb.AppendLine(string.Format("Renk 1 (Gövde/Yazı) : {0} (Alt Bant Gövdesi / Üst Yazı)", Color1Hex));
-            sb.AppendLine(string.Format("Renk 2 (Gövde/Yazı) : {0} (Üst Bant Gövdesi / Alt Yazı)", Color2Hex));
+            sb.AppendLine(string.Format("Düz Klips Zemin  : {0}", FlatBgColorHex));
+            sb.AppendLine(string.Format("Düz Klips Yazı   : {0}", FlatTextColorHex));
+            if (isDual)
+            {
+                sb.AppendLine(string.Format("Çift Alt Şerit   : {0}", DualBotColorHex));
+                sb.AppendLine(string.Format("Çift Üst Şerit   : {0}", DualTopColorHex));
+                if (Mode == GeneratorMode.SiraliKlips)
+                    sb.AppendLine(string.Format("Çift Renk Yazı   : {0}", DualTextColorHex));
+                else
+                    sb.AppendLine(string.Format("Çift Yazı Düzeni : Üst yazı {0} (Alt Şerit) / Alt yazı {1} (Üst Şerit)", DualBotColorHex, DualTopColorHex));
+            }
             sb.AppendLine("============================================================");
             sb.AppendLine("NOT: Bu ayarları tekrar uygulamaya yüklemek için");
             sb.AppendLine("PigeonRingGenerator'da '📂 Ayarları .3mf'den Yükle...'");
@@ -3015,7 +3128,14 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             cfg.Material = ExtractString(json, "material", cfg.Material);
             cfg.Color1Hex = ExtractString(json, "color1Hex", cfg.Color1Hex);
             cfg.Color2Hex = ExtractString(json, "color2Hex", cfg.Color2Hex);
+            cfg.ModelHeightMm = NormalizeModelHeightMm(ExtractDouble(json, "modelHeightMm", 9.00));
+            cfg.FlatBgColorHex = ExtractString(json, "flatBgColorHex", cfg.Color1Hex);
+            cfg.FlatTextColorHex = ExtractString(json, "flatTextColorHex", cfg.Color2Hex);
+            cfg.DualBotColorHex = ExtractString(json, "dualBotColorHex", cfg.Color1Hex);
+            cfg.DualTopColorHex = ExtractString(json, "dualTopColorHex", cfg.Color2Hex);
+            cfg.DualTextColorHex = ExtractString(json, "dualTextColorHex", cfg.Mode == GeneratorMode.SiraliKlips ? "#FFFFFF" : cfg.Color2Hex);
             cfg.SpeedProfile = ExtractString(json, "speedProfile", "fast");
+            cfg.NoBrim = ExtractBool(json, "noBrim", false);
             cfg.CreatedDate = ExtractString(json, "createdDate", cfg.CreatedDate);
 
             double legacyHeight = ExtractDouble(json, "textHeightMm", 3.40);
@@ -3035,8 +3155,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
             cfg.StartNum = (int)ExtractDouble(json, "startNum", 1);
             cfg.EndNum = (int)ExtractDouble(json, "endNum", 10);
-            string incGen = ExtractString(json, "includeGender", "true");
-            cfg.IncludeGender = !string.Equals(incGen, "false", StringComparison.OrdinalIgnoreCase);
+            cfg.IncludeGender = ExtractBool(json, "includeGender", true);
             cfg.SeqFont = ExtractString(json, "seqFont", cfg.SeqFont);
             cfg.SeqTextHeightMm = ExtractDouble(json, "seqTextHeightMm", 3.80);
             cfg.SeqStretch = ExtractDouble(json, "seqStretch", 100.0);
@@ -3048,10 +3167,19 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             cfg.EmbedMm = ExtractDouble(json, "embedMm", cfg.EmbedMm);
             cfg.OverhangChamferDeg = ExtractDouble(json, "overhangChamferDeg", cfg.OverhangChamferDeg);
 
-            string sSoftG = ExtractString(json, "useSoftG", "false");
-            cfg.UseSoftG = string.Equals(sSoftG, "true", StringComparison.OrdinalIgnoreCase);
+            cfg.UseSoftG = ExtractBool(json, "useSoftG", false);
 
             return cfg;
+        }
+
+        private static bool ExtractBool(string json, string key, bool fallback)
+        {
+            var match = System.Text.RegularExpressions.Regex.Match(json, "\"" + key + "\"\\s*:\\s*(?:\"([^\"]*)\"|(true|false))", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (!match.Success) return fallback;
+            string v = !string.IsNullOrEmpty(match.Groups[1].Value) ? match.Groups[1].Value : match.Groups[2].Value;
+            if (string.Equals(v, "true", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(v, "false", StringComparison.OrdinalIgnoreCase)) return false;
+            return fallback;
         }
 
         private static string ExtractString(string json, string key, string fallback)
@@ -3086,6 +3214,28 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                         using (StreamReader sr = new StreamReader(entry.Open(), Encoding.UTF8))
                         {
                             return FromJson(sr.ReadToEnd());
+                        }
+                    }
+
+                    // Eski toplu / sepet .3mf dosyaları için project_settings.config üzerinden temel ayarları kurtar
+                    var projEntry = zip.GetEntry("Metadata/project_settings.config");
+                    if (projEntry != null)
+                    {
+                        using (StreamReader sr = new StreamReader(projEntry.Open(), Encoding.UTF8))
+                        {
+                            string pjson = sr.ReadToEnd();
+                            RingConfig fb = new RingConfig();
+                            string lhStr = ExtractString(pjson, "layer_height", "0.12");
+                            double lhVal;
+                            if (double.TryParse(lhStr, NumberStyles.Any, CultureInfo.InvariantCulture, out lhVal) && lhVal > 0.05)
+                                fb.SeqLayerHeight = lhVal;
+                            string brimStr = ExtractString(pjson, "brim_type", "outer_only");
+                            fb.NoBrim = string.Equals(brimStr, "no_brim", StringComparison.OrdinalIgnoreCase);
+                            if (pjson.IndexOf("PETG HIZLI", StringComparison.OrdinalIgnoreCase) >= 0) fb.Material = "PETG HIZLI";
+                            else if (pjson.IndexOf("PETG", StringComparison.OrdinalIgnoreCase) >= 0) fb.Material = "PETG";
+                            else if (pjson.IndexOf("PLA (3 Duvar)", StringComparison.OrdinalIgnoreCase) >= 0 || pjson.IndexOf("PLA+", StringComparison.OrdinalIgnoreCase) >= 0) fb.Material = "PLA (3 Duvar)";
+                            else fb.Material = "PLA";
+                            return fb;
                         }
                     }
 
@@ -3241,15 +3391,47 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                         var m = System.Text.RegularExpressions.Regex.Match(v, @"([0-9\.]+)");
                         if (m.Success) double.TryParse(m.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out cfg.OverhangChamferDeg);
                     }
+                    else if (k.Contains("Toplam Halka Boyu"))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(v, @"([0-9\.]+)");
+                        double val;
+                        if (m.Success && double.TryParse(m.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out val))
+                            cfg.ModelHeightMm = NormalizeModelHeightMm(val);
+                    }
+                    else if (k.Contains("Düz Klips Zemin"))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(v, @"(#[0-9A-Fa-f]{6})");
+                        if (m.Success) cfg.FlatBgColorHex = m.Groups[1].Value;
+                    }
+                    else if (k.Contains("Düz Klips Yazı"))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(v, @"(#[0-9A-Fa-f]{6})");
+                        if (m.Success) cfg.FlatTextColorHex = m.Groups[1].Value;
+                    }
+                    else if (k.Contains("Çift Alt Şerit"))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(v, @"(#[0-9A-Fa-f]{6})");
+                        if (m.Success) cfg.DualBotColorHex = m.Groups[1].Value;
+                    }
+                    else if (k.Contains("Çift Üst Şerit"))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(v, @"(#[0-9A-Fa-f]{6})");
+                        if (m.Success) cfg.DualTopColorHex = m.Groups[1].Value;
+                    }
+                    else if (k.Contains("Çift Renk Yazı"))
+                    {
+                        var m = System.Text.RegularExpressions.Regex.Match(v, @"(#[0-9A-Fa-f]{6})");
+                        if (m.Success) cfg.DualTextColorHex = m.Groups[1].Value;
+                    }
                     else if (k.Contains("Renk 1"))
                     {
                         var m = System.Text.RegularExpressions.Regex.Match(v, @"(#[0-9A-Fa-f]{6})");
-                        if (m.Success) cfg.Color1Hex = m.Groups[1].Value;
+                        if (m.Success) { cfg.Color1Hex = m.Groups[1].Value; cfg.FlatBgColorHex = cfg.Color1Hex; cfg.DualBotColorHex = cfg.Color1Hex; }
                     }
                     else if (k.Contains("Renk 2"))
                     {
                         var m = System.Text.RegularExpressions.Regex.Match(v, @"(#[0-9A-Fa-f]{6})");
-                        if (m.Success) cfg.Color2Hex = m.Groups[1].Value;
+                        if (m.Success) { cfg.Color2Hex = m.Groups[1].Value; cfg.FlatTextColorHex = cfg.Color2Hex; cfg.DualTopColorHex = cfg.Color2Hex; cfg.DualTextColorHex = cfg.Color2Hex; }
                     }
                 }
                 return cfg;
@@ -3258,6 +3440,481 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             {
                 return null;
             }
+        }
+    }
+
+    public class FilamentPaletteResult
+    {
+        public List<string> Colors = new List<string>();
+        public int FlatBgExt = 1;
+        public int FlatTextExt = 1;
+        public int DualBotExt = 1;
+        public int DualTopExt = 1;
+        public int DualTextExt = 1;
+        public bool TooManyColors { get { return Colors.Count > 4; } }
+    }
+
+    public static double NormalizeModelHeightMm(double h)
+    {
+        double[] allowed = new double[] { 4.00, 4.50, 6.00, 8.00, 9.00 };
+        double best = 9.00;
+        double bestDiff = double.MaxValue;
+        foreach (double a in allowed)
+        {
+            double d = Math.Abs(h - a);
+            if (d < bestDiff) { bestDiff = d; best = a; }
+        }
+        return best;
+    }
+
+    public static double GetClipXyScale(double modelHeightMm)
+    {
+        return Math.Abs(NormalizeModelHeightMm(modelHeightMm) - 6.00) < 0.05 ? 0.85 : 1.00;
+    }
+
+    public static double ComputeSafeMaxTextMm(double bandMm)
+    {
+        if (bandMm >= 8.50) return 7.60;
+        if (bandMm >= 7.50) return 6.70;
+        if (bandMm >= 5.50) return 5.20;
+        if (bandMm >= 4.25) return 4.00;
+        if (bandMm >= 3.50) return 3.55;
+        return Math.Round(bandMm * 0.85, 2);
+    }
+
+    public static string NormalizeHexColor(string hex, string fallback = "#FFFFFF")
+    {
+        string raw = string.IsNullOrEmpty(hex) ? fallback : hex.Trim();
+        if (!raw.StartsWith("#")) raw = "#" + raw;
+        if (raw.Length == 7) return raw.ToUpperInvariant();
+        return fallback.ToUpperInvariant();
+    }
+
+    public static FilamentPaletteResult BuildFilamentPalette(bool isDualPlate,
+        string flatBgHex, string flatTextHex, string dualBotHex, string dualTopHex, string dualTextHex)
+    {
+        FilamentPaletteResult res = new FilamentPaletteResult();
+        Func<string, int> addSlot = hex =>
+        {
+            string norm = NormalizeHexColor(hex);
+            int idx = res.Colors.IndexOf(norm);
+            if (idx < 0)
+            {
+                res.Colors.Add(norm);
+                idx = res.Colors.Count - 1;
+            }
+            return idx + 1;
+        };
+
+        res.FlatBgExt = addSlot(flatBgHex);
+        res.FlatTextExt = addSlot(flatTextHex);
+        if (isDualPlate)
+        {
+            res.DualBotExt = addSlot(dualBotHex);
+            res.DualTopExt = addSlot(dualTopHex);
+            res.DualTextExt = addSlot(dualTextHex);
+        }
+        else
+        {
+            res.DualBotExt = res.FlatBgExt;
+            res.DualTopExt = res.FlatBgExt;
+            res.DualTextExt = res.FlatTextExt;
+        }
+        return res;
+    }
+
+    public static Dictionary<string, int[]> ColorTempOverrides = new Dictionary<string, int[]>(StringComparer.OrdinalIgnoreCase);
+    private static bool colorTempOverridesLoaded = false;
+
+    public static void EnsureColorTempOverridesLoaded()
+    {
+        if (colorTempOverridesLoaded) return;
+        colorTempOverridesLoaded = true;
+        try
+        {
+            string p = Path.Combine(GetUserSettingsDir(), "color_temp_overrides.txt");
+            if (!File.Exists(p)) return;
+            foreach (string line in File.ReadAllLines(p, Encoding.UTF8))
+            {
+                string[] parts = line.Trim().Split('|');
+                int tInit, tNorm;
+                if (parts.Length >= 4 && int.TryParse(parts[2], out tInit) && int.TryParse(parts[3], out tNorm))
+                {
+                    string key = parts[0].Trim().ToUpperInvariant() + "|" + parts[1].Trim().ToUpperInvariant();
+                    ColorTempOverrides[key] = new int[] { tInit, tNorm };
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static void SaveColorTempOverrides()
+    {
+        try
+        {
+            string dir = GetUserSettingsDir();
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            List<string> lines = new List<string>();
+            foreach (var kv in ColorTempOverrides)
+            {
+                if (kv.Value != null && kv.Value.Length >= 2)
+                    lines.Add(string.Format("{0}|{1}|{2}", kv.Key, kv.Value[0], kv.Value[1]));
+            }
+            File.WriteAllLines(Path.Combine(dir, "color_temp_overrides.txt"), lines.ToArray(), Encoding.UTF8);
+        }
+        catch { }
+    }
+
+    public static bool IsPlaPlusMaterial(string matType)
+    {
+        return string.Equals(matType, "PLA (3 Duvar)", StringComparison.OrdinalIgnoreCase) ||
+               string.Equals(matType, "PLA+", StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static void GetDefaultNozzleTemps(string matType, out int initTemp, out int normTemp)
+    {
+        bool isPlaPlus = IsPlaPlusMaterial(matType);
+        bool isPla = isPlaPlus || string.Equals(matType, "PLA", StringComparison.OrdinalIgnoreCase);
+        bool isPetgFast = string.Equals(matType, "PETG HIZLI", StringComparison.OrdinalIgnoreCase);
+        if (isPlaPlus) { initTemp = 220; normTemp = 215; }
+        else if (isPla) { initTemp = 215; normTemp = 205; }
+        else if (isPetgFast) { initTemp = 240; normTemp = 240; }
+        else { initTemp = 240; normTemp = 235; }
+    }
+
+    private static void ResolveSlotTempAndProfile(string matType, string output3mf, string hexColor,
+        out string initTemp, out string normTemp, out string filProfileName)
+    {
+        EnsureColorTempOverridesLoaded();
+        int defInit, defNorm;
+        GetDefaultNozzleTemps(matType, out defInit, out defNorm);
+        string hexNorm = string.IsNullOrEmpty(hexColor) ? "#FFFFFF" : hexColor.Trim().ToUpperInvariant();
+        string key = matType.ToUpperInvariant() + "|" + hexNorm;
+        int[] ov;
+        if (!ColorTempOverrides.TryGetValue(key, out ov) && IsPlaPlusMaterial(matType))
+            ColorTempOverrides.TryGetValue("PLA+|" + hexNorm, out ov);
+        if (ov != null && ov.Length >= 2)
+        {
+            initTemp = ov[0].ToString(CultureInfo.InvariantCulture);
+            normTemp = ov[1].ToString(CultureInfo.InvariantCulture);
+            filProfileName = string.Format("Generic {0} {1} (Klips)({2})", matType, hexNorm.Replace("#", ""), Path.GetFileName(output3mf));
+        }
+        else
+        {
+            initTemp = defInit.ToString(CultureInfo.InvariantCulture);
+            normTemp = defNorm.ToString(CultureInfo.InvariantCulture);
+            filProfileName = string.Format("Generic {0} (Klips)({1})", matType, Path.GetFileName(output3mf));
+        }
+    }
+
+    private static string EnsureProcessDiffSettings(string json)
+    {
+        return System.Text.RegularExpressions.Regex.Replace(
+            json,
+            "(\"different_settings_to_system\"\\s*:\\s*\\[\\s*\")([^\"]*)(\")",
+            delegate(System.Text.RegularExpressions.Match m)
+            {
+                var set = new HashSet<string>(StringComparer.Ordinal);
+                foreach (string part in m.Groups[2].Value.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                    set.Add(part.Trim());
+                string[] required = new[] {
+                    "brim_object_gap", "brim_type", "brim_width", "bottom_shell_layers",
+                    "detect_thin_wall", "enable_auto_brim", "gap_infill_speed",
+                    "initial_layer_print_height", "inner_wall_speed", "internal_solid_infill_speed",
+                    "layer_height", "outer_wall_speed", "prime_tower_brim_width",
+                    "prime_tower_width", "prime_volume", "seam_position",
+                    "small_perimeter_speed", "sparse_infill_speed", "top_shell_layers",
+                    "top_shell_thickness", "top_surface_speed", "travel_speed",
+                    "wall_generator", "wall_loops",
+                    "wipe_tower_extra_rib_length", "wipe_tower_extra_spacing", "wipe_tower_rib_width"
+                };
+                foreach (string k in required) set.Add(k);
+                var list = new List<string>(set);
+                list.Sort(StringComparer.Ordinal);
+                return m.Groups[1].Value + string.Join(";", list.ToArray()) + m.Groups[3].Value;
+            },
+            System.Text.RegularExpressions.RegexOptions.Singleline);
+    }
+
+    private static void ApplyProjectSlicingSettings(string tempDir, string output3mf, string matType, string speedProfile,
+        double layerHeight, FilamentPaletteResult palette, Action<string> fullLog, bool noBrim = false)
+    {
+        bool isPlaPlus = IsPlaPlusMaterial(matType);
+        bool isPla = isPlaPlus || string.Equals(matType, "PLA", StringComparison.OrdinalIgnoreCase);
+        bool isPetgFast = string.Equals(matType, "PETG HIZLI", StringComparison.OrdinalIgnoreCase);
+        bool effNoBrim = noBrim || !isPla;
+        string slicerFilType = isPla ? "PLA" : "PETG";
+        bool isFastSpeed = string.Equals(speedProfile, "fast", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(speedProfile);
+        int nColors = Math.Max(1, Math.Min(4, palette.Colors.Count));
+        Func<string, string[]> repN = v => RepeatStr(v, nColors);
+
+        string[] slotProfileNames = new string[nColors];
+        string[] slotNormTemps = new string[nColors];
+        string[] slotInitTemps = new string[nColors];
+        for (int i = 0; i < nColors; i++)
+        {
+            string colHex = (i < palette.Colors.Count) ? palette.Colors[i] : "#FFFFFF";
+            ResolveSlotTempAndProfile(matType, output3mf, colHex, out slotInitTemps[i], out slotNormTemps[i], out slotProfileNames[i]);
+        }
+
+        string filProfileName = slotProfileNames[0];
+        string inheritsFil = isPla ? "Generic PLA" : "Generic PETG";
+
+        bool effFastSpeed = isFastSpeed;
+        string sOuterWallSpeed = effFastSpeed ? (isPetgFast ? "105" : "80") : "30";
+        string sInnerWallSpeed = effFastSpeed ? "300" : "45";
+        string sSmallPerimeterSpeed = effFastSpeed ? (isPetgFast ? "65" : "50") : "20";
+        string sSparseInfillSpeed = effFastSpeed ? "270" : "50";
+        string sTopSurfaceSpeed = effFastSpeed ? "200" : "30";
+        string sInitialLayerSpeed = (isPla && noBrim) ? "16" : (effFastSpeed ? "50" : "18");
+        string sInitialLayerInfillSpeed = (isPla && noBrim) ? "22" : (effFastSpeed ? "105" : "25");
+        string sTravelSpeed = effFastSpeed ? "500" : "250";
+        string sInitialLayerTravelSpeed = effFastSpeed ? "500" : "150";
+
+        string wallLoops = "3";
+        string nozzleTemp = slotNormTemps[0];
+        string nozzleInitialTemp = slotInitTemps[0];
+        string rangeHigh = isPla ? "230" : "265";
+        string rangeLow = isPla ? "190" : "220";
+        string bedTemp = isPla ? ((isFastSpeed && !noBrim) ? "65" : (noBrim ? "65" : "60")) : "75";
+        string bedInitialTemp = isPla ? "65" : "80";
+        string retLength = "1.0";
+        string retSpeed = "45";
+        string deretSpeed = "40";
+        string wipeDist = "3";
+        string fanMin = isPlaPlus ? "50" : (isPla ? "100" : (isPetgFast ? "15" : "10"));
+        string fanMax = isPlaPlus ? "65" : (isPla ? "100" : (isPetgFast ? "35" : "30"));
+        string flowRatio = "0.93";
+        string maxVolSpeed = isPla ? "16" : (isPetgFast ? "15" : "12");
+
+        double effLayerH = (layerHeight > 0.05) ? layerHeight : (isPetgFast ? 0.16 : 0.12);
+        string layerHeightStr = effLayerH.ToString("F2", CultureInfo.InvariantCulture);
+        string procInherits = "fdm_process_U1_" + layerHeightStr;
+        string settingIdStr = (Math.Abs(effLayerH - 0.16) < 0.01) ? "GP107" : ((Math.Abs(effLayerH - 0.20) < 0.01) ? "GP004" : "GP004");
+        string btmShell = (effLayerH >= 0.15) ? "4" : "5";
+        string topShell = (Math.Abs(effLayerH - 0.16) < 0.01) ? "6" : "5";
+        string topThick = (effLayerH >= 0.15) ? "1.0" : "0.6";
+        string procName = isFastSpeed
+            ? string.Format("{0}mm Standard @Snapmaker U1 (0.4 nozzle)", layerHeightStr)
+            : string.Format("{0}mm Color Mixing @Snapmaker U1 (0.4 nozzle)", layerHeightStr);
+
+        if (fullLog != null)
+            fullLog(string.Format("[5/5] Dilimleme parametreleri ({0}) ve {1} renkli {2} profili uygulanıyor...",
+                isFastSpeed ? "HIZLI BASKI" : "YAVAŞ BASKI", nColors, matType));
+
+        // 1. Metadata/process_settings_1.config (YALNIZCA resmi process parametreleri; makine/filament anahtarları yasaktır)
+        string procPath = Path.Combine(tempDir, "Metadata", "process_settings_1.config");
+        if (File.Exists(procPath))
+        {
+            string json = File.ReadAllText(procPath, Encoding.UTF8);
+            json = SetJsonVal(json, "name", procName);
+            json = SetJsonVal(json, "print_settings_id", procName);
+            json = SetJsonArray(json, "compatible_printers", "Snapmaker U1 (0.4 nozzle)");
+            json = SetJsonVal(json, "from", "project");
+            json = SetJsonVal(json, "inherits", procInherits);
+            json = SetJsonVal(json, "layer_height", layerHeightStr);
+            json = SetJsonVal(json, "initial_layer_print_height", "0.20");
+            json = SetJsonVal(json, "bottom_shell_layers", btmShell);
+            json = SetJsonVal(json, "top_shell_layers", topShell);
+            json = SetJsonVal(json, "top_shell_thickness", topThick);
+            json = SetJsonVal(json, "support_top_z_distance", layerHeightStr);
+            json = SetJsonVal(json, "support_bottom_z_distance", layerHeightStr);
+            json = SetJsonVal(json, "wall_generator", "classic");
+            json = SetJsonVal(json, "detect_thin_wall", "0");
+            json = SetJsonVal(json, "enable_arc_fitting", "0");
+            json = SetJsonVal(json, "line_width", "0.42");
+            json = SetJsonVal(json, "outer_wall_line_width", "0.42");
+            json = SetJsonVal(json, "inner_wall_line_width", "0.45");
+            json = SetJsonVal(json, "initial_layer_line_width", "0.50");
+            json = SetJsonVal(json, "wall_loops", wallLoops);
+            json = SetJsonVal(json, "sparse_infill_density", "100%");
+            json = SetJsonVal(json, "sparse_infill_pattern", "rectilinear");
+            json = SetJsonVal(json, "outer_wall_speed", sOuterWallSpeed);
+            json = SetJsonVal(json, "inner_wall_speed", sInnerWallSpeed);
+            json = SetJsonVal(json, "small_perimeter_speed", sSmallPerimeterSpeed);
+            json = SetJsonVal(json, "sparse_infill_speed", sSparseInfillSpeed);
+            json = SetJsonVal(json, "top_surface_speed", sTopSurfaceSpeed);
+            json = SetJsonVal(json, "initial_layer_speed", sInitialLayerSpeed);
+            json = SetJsonVal(json, "initial_layer_infill_speed", sInitialLayerInfillSpeed);
+            json = SetJsonVal(json, "travel_speed", sTravelSpeed);
+            json = SetJsonVal(json, "initial_layer_travel_speed", sInitialLayerTravelSpeed);
+            json = SetJsonVal(json, "reduce_infill_retraction", "0");
+            json = SetJsonVal(json, "seam_position", "back");
+            json = SetJsonVal(json, "wipe_on_loops", "1");
+            json = SetJsonVal(json, "role_based_wipe_speed", "1");
+            json = SetJsonVal(json, "brim_type", effNoBrim ? "no_brim" : "outer_only");
+            json = SetJsonVal(json, "brim_width", effNoBrim ? "0" : "2");
+            json = SetJsonVal(json, "brim_object_gap", "0.14");
+            json = SetJsonVal(json, "enable_auto_brim", "0");
+            json = SetJsonVal(json, "elefant_foot_compensation", "0");
+            if (isPla && effNoBrim) json = SetJsonVal(json, "auxiliary_fan", "0");
+            json = EnsureProcessDiffSettings(json);
+            json = ApplyU1PrimeTowerProcessSettings(json, true, isPla);
+            json = SetJsonVal(json, "reduce_crossing_wall", "1");
+            json = SetJsonVal(json, "max_travel_detour_distance", "30");
+            File.WriteAllText(procPath, json, Encoding.UTF8);
+        }
+
+        // 2. Metadata/project_settings.config
+        string projPath = Path.Combine(tempDir, "Metadata", "project_settings.config");
+        if (File.Exists(projPath))
+        {
+            string json = File.ReadAllText(projPath, Encoding.UTF8);
+            json = SetJsonVal(json, "print_settings_id", procName);
+            json = SetJsonVal(json, "name", procName);
+            json = SetJsonVal(json, "setting_id", settingIdStr);
+            json = SetJsonVal(json, "inherits", procInherits);
+            json = SetJsonVal(json, "layer_height", layerHeightStr);
+            json = SetJsonVal(json, "initial_layer_print_height", "0.20");
+            json = SetJsonVal(json, "bottom_shell_layers", btmShell);
+            json = SetJsonVal(json, "top_shell_layers", topShell);
+            json = SetJsonVal(json, "top_shell_thickness", topThick);
+            json = SetJsonVal(json, "support_top_z_distance", layerHeightStr);
+            json = SetJsonVal(json, "support_bottom_z_distance", layerHeightStr);
+            json = SetJsonVal(json, "wall_generator", "classic");
+            json = SetJsonVal(json, "detect_thin_wall", "0");
+            json = SetJsonVal(json, "enable_arc_fitting", "0");
+            json = SetJsonVal(json, "line_width", "0.42");
+            json = SetJsonVal(json, "outer_wall_line_width", "0.42");
+            json = SetJsonVal(json, "inner_wall_line_width", "0.45");
+            json = SetJsonVal(json, "initial_layer_line_width", "0.50");
+            json = SetJsonVal(json, "wall_loops", wallLoops);
+            json = SetJsonVal(json, "sparse_infill_density", "100%");
+            json = SetJsonVal(json, "sparse_infill_pattern", "rectilinear");
+            json = SetJsonVal(json, "outer_wall_speed", sOuterWallSpeed);
+            json = SetJsonVal(json, "inner_wall_speed", sInnerWallSpeed);
+            json = SetJsonVal(json, "small_perimeter_speed", sSmallPerimeterSpeed);
+            json = SetJsonVal(json, "sparse_infill_speed", sSparseInfillSpeed);
+            json = SetJsonVal(json, "top_surface_speed", sTopSurfaceSpeed);
+            json = SetJsonVal(json, "initial_layer_speed", sInitialLayerSpeed);
+            json = SetJsonVal(json, "initial_layer_infill_speed", sInitialLayerInfillSpeed);
+            json = SetJsonVal(json, "travel_speed", sTravelSpeed);
+            json = SetJsonVal(json, "initial_layer_travel_speed", sInitialLayerTravelSpeed);
+            json = SetJsonVal(json, "reduce_infill_retraction", "0");
+            json = SetJsonVal(json, "seam_position", "back");
+            json = SetJsonVal(json, "wipe_on_loops", "1");
+            json = SetJsonVal(json, "role_based_wipe_speed", "1");
+            json = SetJsonVal(json, "brim_type", effNoBrim ? "no_brim" : "outer_only");
+            json = SetJsonVal(json, "brim_width", effNoBrim ? "0" : "2");
+            json = SetJsonVal(json, "brim_object_gap", "0.14");
+            json = SetJsonVal(json, "enable_auto_brim", "0");
+            json = SetJsonVal(json, "elefant_foot_compensation", "0");
+            if (isPla && effNoBrim) json = SetJsonVal(json, "auxiliary_fan", "0");
+            json = EnsureProcessDiffSettings(json);
+
+            json = ApplyU1PrimeTowerProcessSettings(json, false, isPla);
+            json = ApplyU1PrimeTowerMachineSettings(json);
+            json = ApplyU1PrimeTowerFilamentSettings(json, nColors, isPla);
+            json = SetJsonArray(json, "wipe_tower_x", repN("25"));
+            json = SetJsonArray(json, "wipe_tower_y", repN("195"));
+            json = SetJsonVal(json, "reduce_crossing_wall", "1");
+            json = SetJsonVal(json, "max_travel_detour_distance", "30");
+
+            json = SetJsonArray(json, "filament_colour", palette.Colors.ToArray());
+            json = SetJsonArray(json, "filament_type", repN(slicerFilType));
+            json = SetJsonArray(json, "filament_settings_id", slotProfileNames);
+            json = SetJsonArray(json, "nozzle_temperature", slotNormTemps);
+            json = SetJsonArray(json, "nozzle_temperature_initial_layer", slotInitTemps);
+            json = SetJsonArray(json, "nozzle_temperature_range_high", repN(rangeHigh));
+            json = SetJsonArray(json, "nozzle_temperature_range_low", repN(rangeLow));
+            json = SetJsonArray(json, "hot_plate_temp", repN(bedTemp));
+            json = SetJsonArray(json, "hot_plate_temp_initial_layer", repN(bedInitialTemp));
+            json = SetJsonArray(json, "textured_plate_temp", repN(bedTemp));
+            json = SetJsonArray(json, "textured_plate_temp_initial_layer", repN(bedInitialTemp));
+            json = SetJsonArray(json, "filament_max_volumetric_speed", repN(maxVolSpeed));
+            json = SetJsonArray(json, "fan_min_speed", repN(fanMin));
+            json = SetJsonArray(json, "fan_max_speed", repN(fanMax));
+            json = SetJsonArray(json, "filament_flow_ratio", repN(flowRatio));
+            json = SetJsonArray(json, "filament_retraction_length", repN(retLength));
+            json = SetJsonArray(json, "filament_retraction_speed", repN(retSpeed));
+            json = SetJsonArray(json, "filament_deretraction_speed", repN(deretSpeed));
+            json = SetJsonArray(json, "filament_retract_when_changing_layer", repN("1"));
+            json = SetJsonArray(json, "filament_wipe", repN("1"));
+            json = SetJsonArray(json, "filament_wipe_distance", repN(wipeDist));
+            json = SetJsonArray(json, "retraction_length", repN(retLength));
+            json = SetJsonArray(json, "retraction_speed", repN(retSpeed));
+            json = SetJsonArray(json, "deretraction_speed", repN(deretSpeed));
+            json = SetJsonArray(json, "retract_before_wipe", repN("70%"));
+            json = SetJsonArray(json, "wipe", repN("1"));
+            json = SetJsonArray(json, "wipe_distance", repN(wipeDist));
+            json = SetJsonArray(json, "z_hop", repN("0"));
+
+            string[] fmat = new string[nColors * nColors];
+            for (int r = 0; r < nColors; r++)
+                for (int c = 0; c < nColors; c++)
+                    fmat[r * nColors + c] = (r == c) ? "0" : "240";
+            json = SetJsonArray(json, "flush_volumes_matrix", fmat);
+            json = SetJsonArray(json, "flush_volumes_vector", repN("240"));
+            json = SetJsonArray(json, "wiping_volumes_extruders", repN("240"));
+            json = SetJsonVal(json, "flush_multiplier", "1");
+            File.WriteAllText(projPath, json, Encoding.UTF8);
+        }
+
+        // 3. Metadata/filament_settings_1..N.config
+        string fil1Path = Path.Combine(tempDir, "Metadata", "filament_settings_1.config");
+        if (File.Exists(fil1Path))
+        {
+            string fjsonBase = File.ReadAllText(fil1Path, Encoding.UTF8);
+            fjsonBase = SetJsonVal(fjsonBase, "from", "project");
+            fjsonBase = SetJsonVal(fjsonBase, "inherits", inheritsFil);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_type", slicerFilType);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_vendor", "Generic");
+            fjsonBase = SetJsonArray(fjsonBase, "nozzle_temperature_range_high", rangeHigh);
+            fjsonBase = SetJsonArray(fjsonBase, "nozzle_temperature_range_low", rangeLow);
+            fjsonBase = SetJsonArray(fjsonBase, "hot_plate_temp", bedTemp);
+            fjsonBase = SetJsonArray(fjsonBase, "hot_plate_temp_initial_layer", bedInitialTemp);
+            fjsonBase = SetJsonArray(fjsonBase, "textured_plate_temp", bedTemp);
+            fjsonBase = SetJsonArray(fjsonBase, "textured_plate_temp_initial_layer", bedInitialTemp);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_max_volumetric_speed", maxVolSpeed);
+            fjsonBase = SetJsonArray(fjsonBase, "fan_min_speed", fanMin);
+            fjsonBase = SetJsonArray(fjsonBase, "fan_max_speed", fanMax);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_flow_ratio", flowRatio);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_retraction_length", retLength);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_retraction_speed", retSpeed);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_deretraction_speed", deretSpeed);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_retract_when_changing_layer", "1");
+            fjsonBase = SetJsonArray(fjsonBase, "filament_wipe", "1");
+            fjsonBase = SetJsonArray(fjsonBase, "filament_wipe_distance", wipeDist);
+            fjsonBase = SetJsonArray(fjsonBase, "filament_retract_before_wipe", "70%");
+            fjsonBase = SetJsonArray(fjsonBase, "filament_z_hop", "0");
+            fjsonBase = ApplyU1PrimeTowerFilamentSettings(fjsonBase, 1, isPla);
+            for (int fi = 1; fi <= nColors; fi++)
+            {
+                string fjson = SetJsonArray(fjsonBase, "filament_settings_id", slotProfileNames[fi - 1]);
+                fjson = SetJsonVal(fjson, "name", slotProfileNames[fi - 1]);
+                fjson = SetJsonArray(fjson, "nozzle_temperature", slotNormTemps[fi - 1]);
+                fjson = SetJsonArray(fjson, "nozzle_temperature_initial_layer", slotInitTemps[fi - 1]);
+                File.WriteAllText(Path.Combine(tempDir, "Metadata", string.Format("filament_settings_{0}.config", fi)), fjson, Encoding.UTF8);
+            }
+        }
+        for (int fi = nColors + 1; fi <= 16; fi++)
+        {
+            string extraFil = Path.Combine(tempDir, "Metadata", string.Format("filament_settings_{0}.config", fi));
+            if (File.Exists(extraFil)) File.Delete(extraFil);
+        }
+
+        // 4. Metadata/machine_settings_1.config
+        string machPath = Path.Combine(tempDir, "Metadata", "machine_settings_1.config");
+        if (File.Exists(machPath))
+        {
+            string json = File.ReadAllText(machPath, Encoding.UTF8);
+            json = SetJsonVal(json, "name", "Snapmaker U1 (0.4 nozzle)");
+            json = SetJsonVal(json, "printer_model", "Snapmaker U1");
+            json = SetJsonVal(json, "printer_settings_id", "Snapmaker U1 (0.4 nozzle)");
+            json = SetJsonVal(json, "from", "project");
+            json = SetJsonVal(json, "default_print_profile", procName);
+            json = SetJsonArray(json, "compatible_printers", "Snapmaker U1 (0.4 nozzle)");
+            json = SetJsonArray(json, "default_filament_profile", slotProfileNames);
+            json = SetJsonArray(json, "retraction_length", retLength, retLength, retLength, retLength);
+            json = SetJsonArray(json, "retraction_speed", retSpeed, retSpeed, retSpeed, retSpeed);
+            json = SetJsonArray(json, "deretraction_speed", deretSpeed, deretSpeed, deretSpeed, deretSpeed);
+            json = SetJsonArray(json, "retract_before_wipe", "70%", "70%", "70%", "70%");
+            json = SetJsonArray(json, "wipe", "1", "1", "1", "1");
+            json = SetJsonArray(json, "wipe_distance", wipeDist, wipeDist, wipeDist, wipeDist);
+            json = SetJsonArray(json, "z_hop", "0", "0", "0", "0");
+            json = SetJsonArray(json, "retract_when_changing_layer", "1", "1", "1", "1");
+            json = ApplyU1PrimeTowerMachineSettings(json);
+            File.WriteAllText(machPath, json, Encoding.UTF8);
         }
     }
 
@@ -3275,8 +3932,21 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         }
         if (includeGender)
         {
-            list.Add("DiŞi");
+            list.Add("DİŞİ");
             list.Add("ERKEK");
+        }
+        return list;
+    }
+
+    public static List<string> BuildCustomLabels(string raw)
+    {
+        var list = new List<string>();
+        if (string.IsNullOrWhiteSpace(raw)) return list;
+        string[] parts = raw.Split(new[] { ',', ';', '\r', '\n', '\t', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (string p in parts)
+        {
+            string t = p.Trim();
+            if (t.Length > 0) list.Add(t);
         }
         return list;
     }
@@ -3291,7 +3961,13 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                                                    double stretchY = 100.0,
                                                    string speedProfile = "fast",
                                                    double layerHeight = 0.12,
-                                                   bool autoSpread = false)
+                                                   bool autoSpread = false,
+                                                   List<string> customLabels = null,
+                                                   double modelHeightMm = 9.00,
+                                                   string flatBgColorHex = null,
+                                                   string flatTextColorHex = null,
+                                                   string dualTextColorHex = null,
+                                                   bool noBrim = false)
     {
         output3mf = output3mf.Trim('"', '\'').TrimEnd('\\', '/');
         string logPath = Path.Combine(GetAppDataDir(), "generator.log");
@@ -3305,23 +3981,48 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         try
         {
             if (string.IsNullOrEmpty(fontName)) fontName = "Trebuchet MS";
-            if (textHeightWorld > 9.00) textHeightWorld = 9.00;
-            bool isPla = string.Equals(material, "PLA", StringComparison.OrdinalIgnoreCase);
-            string matType = isPla ? "PLA" : "PETG";
+            modelHeightMm = NormalizeModelHeightMm(modelHeightMm);
+            bool isDualPlate = modelHeightMm > 5.0;
+            double maxBandTextMm = ComputeSafeMaxTextMm(modelHeightMm);
+            if (textHeightWorld > modelHeightMm) textHeightWorld = modelHeightMm;
+
+            string flatBg = NormalizeHexColor(string.IsNullOrEmpty(flatBgColorHex) ? color1Hex : flatBgColorHex);
+            string flatText = NormalizeHexColor(string.IsNullOrEmpty(flatTextColorHex) ? color3Hex : flatTextColorHex);
+            string dualBot = NormalizeHexColor(color1Hex);
+            string dualTop = NormalizeHexColor(color2Hex);
+            string dualText = NormalizeHexColor(string.IsNullOrEmpty(dualTextColorHex) ? color3Hex : dualTextColorHex);
+
+            FilamentPaletteResult palette = BuildFilamentPalette(isDualPlate, flatBg, flatText, dualBot, dualTop, dualText);
+            if (palette.TooManyColors)
+            {
+                fullLog(string.Format("HATA: Snapmaker U1 en fazla 4 renk destekler! Şu anda {0} farklı renk seçili ({1}). Lütfen renk sayısını 4 veya altına düşürün.",
+                    palette.Colors.Count, string.Join(", ", palette.Colors.ToArray())));
+                return false;
+            }
+
+            bool isPlaPlus = IsPlaPlusMaterial(material);
+            bool isPla = isPlaPlus || string.Equals(material, "PLA", StringComparison.OrdinalIgnoreCase);
+            bool isPetgFast = string.Equals(material, "PETG HIZLI", StringComparison.OrdinalIgnoreCase);
+            string matType = isPlaPlus ? "PLA (3 Duvar)" : (isPla ? "PLA" : (isPetgFast ? "PETG HIZLI" : "PETG"));
             bool isFastSpeed = string.Equals(speedProfile, "fast", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(speedProfile);
 
-            List<string> labels = BuildLabels(startNum, endNum, includeGender);
+            bool isCustom = (customLabels != null && customLabels.Count > 0);
+            List<string> labels = isCustom ? new List<string>(customLabels) : BuildLabels(startNum, endNum, includeGender);
             int count = labels.Count;
 
             fullLog("=== GÜVERCİN SIRALI KLİPS ÜRETİCİ BAŞLATILDI ===");
             fullLog(string.Format("Tarih/Saat: {0}", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
-            fullLog(string.Format("Seçilen Malzeme (Filament): {0}", matType));
-            fullLog(string.Format("Numara Aralığı: {0}..{1} {2} (Toplam: {3} Adet)", 
-                startNum, endNum, includeGender ? "(+ DiŞi, ERKEK)" : "", count));
-            fullLog(string.Format("Baskı Renkleri (Tam 3 Renk): 1={0} (Alt/Düz Gövde) | 2={1} (Üst Gövde) | 3={2} (Yazı Rengi)", color1Hex, color2Hex, color3Hex));
-            fullLog("Hedef: 2 Ayrı Tabla (" + count + "şer Sıralı Klips)");
-            fullLog(string.Format("Tabla 1: Düz Renk ({0} Gövde, {1} Yazı)", color1Hex, color3Hex));
-            fullLog(string.Format("Tabla 2: Çift Renk ({0} Alt / {1} Üst Gövde, {2} Yazı)", color1Hex, color2Hex, color3Hex));
+            fullLog(string.Format("Seçilen Malzeme (Filament): {0} | Model Yüksekliği: {1:F2} mm", matType, modelHeightMm));
+            fullLog(isCustom
+                ? string.Format("Tekil Numaralar: {0} (Toplam: {1} Adet)", string.Join(", ", labels), count)
+                : string.Format("Numara Aralığı: {0}..{1} {2} (Toplam: {3} Adet)",
+                    startNum, endNum, includeGender ? "(+ DiŞi, ERKEK)" : "", count));
+            fullLog(string.Format("Toplam Benzersiz Renk ({0}/4): {1}", palette.Colors.Count, string.Join(", ", palette.Colors.ToArray())));
+            fullLog(isDualPlate ? ("Hedef: 2 Ayrı Tabla (" + count + "şer Sıralı Klips)") : ("Hedef: Tek Tabla (Düz Renk, " + count + " Sıralı Klips)"));
+            fullLog(string.Format("Tabla 1: Düz Renk ({0} [E{1}] Gövde, {2} [E{3}] Yazı)", flatBg, palette.FlatBgExt, flatText, palette.FlatTextExt));
+            if (isDualPlate)
+                fullLog(string.Format("Tabla 2: Çift Şerit ({0} [E{1}] Alt / {2} [E{3}] Üst Gövde, {4} [E{5}] Yazı)",
+                    dualBot, palette.DualBotExt, dualTop, palette.DualTopExt, dualText, palette.DualTextExt));
             fullLog(string.Format("Yazı: Font={0} | Boyut={1:F2} mm (Dikey: %{2:0}) | Gap={3:F2} mm | Kalınlık={4:F2} mm", fontName, textHeightWorld, stretchY, charGapMm, widthScale));
             fullLog(string.Format("Kabartma (Emboss): {0:F2} mm | İç Gömülme (Embed): {1:F2} mm", embossMm, embedMm));
 
@@ -3367,32 +4068,41 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
             // 2. Ham tek parça gövdeyi oku, dinamik Z ölçeğini hesapla ve Use-Surface örnekleyici kur
             SolidMesh wholeRing = ParseMeshFromModelXml(ringXml);
-            List<string> twoColorPaint;
-            SolidMesh twoColorRing = BuildTwoColorBody(wholeRing, out twoColorPaint);
-            fullLog(string.Format("Çift renk gövde: alt yarı R1, üst yarı R2 (sınır tam orta yükseklikte, {0} -> {1} üçgen, gövde tek parça).",
-                wholeRing.Triangles.Count, twoColorRing.Triangles.Count));
-            int plate2RingId = 2;
+            {
+                int movedLock = RelaxClipLockGeometry(wholeRing, 1.0);
+                if (movedLock > 0)
+                    fullLog(string.Format("  -> Kilit geçme toleransı rahatlatıldı ({0} köşe, ~0.40 mm boşluk).", movedLock));
+            }
+            List<string> twoColorPaint = null;
+            SolidMesh twoColorRing = null;
+            if (isDualPlate && palette.DualTopExt != palette.DualBotExt)
+            {
+                twoColorRing = BuildTwoColorBody(wholeRing, out twoColorPaint, PaintCodeForExtruder(palette.DualTopExt));
+                fullLog(string.Format("Çift renk gövde: alt yarı E{0}, üst yarı E{1} (sınır tam orta yükseklikte, {2} -> {3} üçgen, gövde tek parça).",
+                    palette.DualBotExt, palette.DualTopExt, wholeRing.Triangles.Count, twoColorRing.Triangles.Count));
+            }
+            int plate2RingId = (twoColorRing != null) ? 2 : 1;
             double origMinZ = double.MaxValue, origMaxZ = double.MinValue;
             foreach (var v in wholeRing.Vertices) { if (v.z < origMinZ) origMinZ = v.z; if (v.z > origMaxZ) origMaxZ = v.z; }
             double origH = (origMaxZ > origMinZ) ? (origMaxZ - origMinZ) : 7.168;
             double splitZ = (origMinZ + origMaxZ) * 0.5;
-            double dynZScale = 9.000 / origH;
+            double dynZScale = modelHeightMm / origH;
             double compTz = -0.616014361;
             double seqPosZ = -(origMinZ + compTz) * dynZScale;
 
             RingSurfaceSampler surfaceSampler = new RingSurfaceSampler(wholeRing, 0.0, -0.2754);
 
-            fullLog("[2/5] Tek parça 9 mm gövde korunuyor (bölme yok)...");
+            fullLog(string.Format(CultureInfo.InvariantCulture, "[2/5] Tek parça {0:F2} mm gövde korunuyor (bölme yok)...", modelHeightMm));
             fullLog(string.Format("  -> Tek Parça Gövde: {0} köşe, {1} üçgen | Z=[{2:F3}, {3:F3}] (dynZScale={4:F6})", wholeRing.Vertices.Count, wholeRing.Triangles.Count, origMinZ, origMaxZ, dynZScale));
 
-            // 3. Sıralı yazı mesh'lerini üret (Use-Surface + Per-Glyph, 236.0° simetrik merkez / 258.0° kilit korumalı yay)
+            // 3. Sıralı yazı mesh'lerini üret (Use-Surface + Per-Glyph, 237.5° simetrik merkez / 275.0° kilit korumalı yay)
             fullLog(string.Format("[3/5] {0} adet sıralı Use-Surface silindirik yazı üretiliyor (Yükseklik={1:F2}mm)...", count, textHeightWorld));
             List<SolidMesh> textMeshes = new List<SolidMesh>();
             for (int i = 0; i < labels.Count; i++)
             {
                 string lbl = labels[i];
                 LastTextFitNote = null;
-                SolidMesh tm = GenerateDistributedCylindricalText(lbl, fontName, textHeightWorld, splitZ, 236.0, embedMm, embossMm, dynZScale, charGapMm, 0, widthScale, 258.0, stretchY / 100.0, false, 0.0, 0.0, true, surfaceSampler, -1.0, autoSpread);
+                SolidMesh tm = GenerateDistributedCylindricalText(lbl, fontName, textHeightWorld, splitZ, 237.5, embedMm, embossMm, dynZScale, charGapMm, 0, widthScale, 275.0, stretchY / 100.0, false, 0.0, 0.0, true, surfaceSampler, -1.0, autoSpread, maxBandTextMm);
                 if (LastTextFitNote != null) fullLog(LastTextFitNote);
                 textMeshes.Add(tm);
                 fullLog(string.Format("  -> [{0}/{1}] Yazı '{2}': {3} köşe, {4} üçgen", i + 1, count, lbl, tm.Vertices.Count, tm.Triangles.Count));
@@ -3445,9 +4155,10 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 sw.WriteLine(" <resources>");
 
                 // Object 1: ring_whole (Tabla 1, düz renk gövde, boyasız)
-                // Object 2: ring_cift_renk (Tabla 2, alt yarı R1 / üst yarı R2 boyalı aynı gövde)
+                // Object 2: ring_cift_renk (Tabla 2, alt/üst şerit boyalı tek parça gövde - sadece çift renk tablada)
                 WriteRingObject(sw, 1, wholeRing, null);
-                WriteRingObject(sw, 2, twoColorRing, twoColorPaint);
+                if (twoColorRing != null)
+                    WriteRingObject(sw, 2, twoColorRing, twoColorPaint);
 
                 // Objects 4..(4 + count - 1): text meshes
                 for (int i = 0; i < count; i++)
@@ -3468,8 +4179,8 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 }
 
                 // Assembly Objects:
-                // Plate 1 (tek parça gövde id=1 + yazı): 4+count .. 4+2*count-1
-                // Plate 2 (alt/üst gövde id=2,3 + yazı): 4+2*count .. 4+3*count-1
+                // Plate 1: 4+count .. 4+2*count-1
+                // Plate 2: 4+2*count .. 4+3*count-1 (yalnızca isDualPlate iken)
                 int nextObjId = 4 + count;
                 for (int i = 0; i < count; i++)
                 {
@@ -3482,21 +4193,25 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                     sw.WriteLine("  </object>");
                 }
 
-                for (int i = 0; i < count; i++)
+                if (isDualPlate)
                 {
-                    int textObjId = 4 + i;
-                    sw.WriteLine(string.Format("  <object id=\"{0}\" type=\"model\">", nextObjId++));
-                    sw.WriteLine("   <components>");
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "    <component objectid=\"{0}\" transform=\"1 0 0 0 1 0 0 0 1 -0.23797 -0.07058 {1:F6}\"/>", plate2RingId, compTz));
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "    <component objectid=\"{0}\" transform=\"1 0 0 0 1 0 0 0 1 -0.23797 -0.07058 {1:F6}\"/>", textObjId, compTz));
-                    sw.WriteLine("   </components>");
-                    sw.WriteLine("  </object>");
+                    for (int i = 0; i < count; i++)
+                    {
+                        int textObjId = 4 + i;
+                        sw.WriteLine(string.Format("  <object id=\"{0}\" type=\"model\">", nextObjId++));
+                        sw.WriteLine("   <components>");
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "    <component objectid=\"{0}\" transform=\"1 0 0 0 1 0 0 0 1 -0.23797 -0.07058 {1:F6}\"/>", plate2RingId, compTz));
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "    <component objectid=\"{0}\" transform=\"1 0 0 0 1 0 0 0 1 -0.23797 -0.07058 {1:F6}\"/>", textObjId, compTz));
+                        sw.WriteLine("   </components>");
+                        sw.WriteLine("  </object>");
+                    }
                 }
 
                 sw.WriteLine(" </resources>");
                 sw.WriteLine(" <build>");
 
                 // Plate 1 build items
+                double seqXyScale = GetClipXyScale(modelHeightMm);
                 for (int i = 0; i < count; i++)
                 {
                     int assId = 4 + count + i;
@@ -3506,22 +4221,25 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                     double posY = startY1 + row * stepY;
 
                     sw.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                        "  <item objectid=\"{0}\" transform=\"0.8209808 0.5709558 0 -0.5709558 0.8209808 0 0 0 {1:F6} {2:F6} {3:F6} {4:F6}\" printable=\"1\"/>",
-                        assId, dynZScale, posX, posY, seqPosZ));
+                        "  <item objectid=\"{0}\" transform=\"{1:F7} {2:F7} 0 {3:F7} {1:F7} 0 0 0 {4:F6} {5:F6} {6:F6} {7:F6}\" printable=\"1\"/>",
+                        assId, 0.8209808 * seqXyScale, 0.5709558 * seqXyScale, -0.5709558 * seqXyScale, dynZScale, posX, posY, seqPosZ));
                 }
 
                 // Plate 2 build items
-                for (int i = 0; i < count; i++)
+                if (isDualPlate)
                 {
-                    int assId = 4 + 2 * count + i;
-                    int row = i / cols;
-                    int col = i % cols;
-                    double posX = startX2 + col * stepX;
-                    double posY = startY2 + row * stepY;
+                    for (int i = 0; i < count; i++)
+                    {
+                        int assId = 4 + 2 * count + i;
+                        int row = i / cols;
+                        int col = i % cols;
+                        double posX = startX2 + col * stepX;
+                        double posY = startY2 + row * stepY;
 
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                        "  <item objectid=\"{0}\" transform=\"0.8209808 0.5709558 0 -0.5709558 0.8209808 0 0 0 {1:F6} {2:F6} {3:F6} {4:F6}\" printable=\"1\"/>",
-                        assId, dynZScale, posX, posY, seqPosZ));
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                            "  <item objectid=\"{0}\" transform=\"{1:F7} {2:F7} 0 {3:F7} {1:F7} 0 0 0 {4:F6} {5:F6} {6:F6} {7:F6}\" printable=\"1\"/>",
+                            assId, 0.8209808 * seqXyScale, 0.5709558 * seqXyScale, -0.5709558 * seqXyScale, dynZScale, posX, posY, seqPosZ));
+                    }
                 }
 
                 sw.WriteLine(" </build>");
@@ -3529,13 +4247,17 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             }
 
             // 6. Metadata/model_settings.config oluştur
+            StringBuilder fmapSb = new StringBuilder();
+            for (int fi = 1; fi <= palette.Colors.Count; fi++) { if (fi > 1) fmapSb.Append(" "); fmapSb.Append(fi); }
+            string fmapStr = fmapSb.ToString();
+
             string modelSettingsPath = Path.Combine(tempDir, "Metadata", "model_settings.config");
             using (StreamWriter sw = new StreamWriter(modelSettingsPath, false, Encoding.UTF8))
             {
                 sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
                 sw.WriteLine("<config>");
 
-                // Plate 1 Assemblies: Tek parça gövde (id=1 -> Ext 1) + Yazı (id=4+i -> Ext 3)
+                // Plate 1 Assemblies
                 for (int i = 0; i < count; i++)
                 {
                     int assId = 4 + count + i;
@@ -3546,40 +4268,43 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                     sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}\"/>", name));
                     sw.WriteLine("    <part id=\"1\" subtype=\"normal_part\">");
                     sw.WriteLine("      <metadata key=\"name\" value=\"ring_whole\"/>");
-                    sw.WriteLine("      <metadata key=\"extruder\" value=\"1\"/>");
+                    sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", palette.FlatBgExt));
                     sw.WriteLine("    </part>");
                     sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", textObjId));
                     sw.WriteLine(string.Format("      <metadata key=\"name\" value=\"text_{0}\"/>", MakeSafeFileName(labels[i])));
-                    sw.WriteLine("      <metadata key=\"extruder\" value=\"3\"/>");
+                    sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", palette.FlatTextExt));
                     sw.WriteLine("    </part>");
                     sw.WriteLine("  </object>");
                 }
 
-                // Plate 2 Assemblies: Tek Parça Gövde (id=1 -> Ext 1), Yazı (id=4+i -> Ext 3)
-                for (int i = 0; i < count; i++)
+                // Plate 2 Assemblies
+                if (isDualPlate)
                 {
-                    int assId = 4 + 2 * count + i;
-                    int textObjId = 4 + i;
-                    string name = "Klips_" + MakeSafeFileName(labels[i]) + "_CiftRenk";
+                    for (int i = 0; i < count; i++)
+                    {
+                        int assId = 4 + 2 * count + i;
+                        int textObjId = 4 + i;
+                        string name = "Klips_" + MakeSafeFileName(labels[i]) + "_CiftRenk";
 
-                    sw.WriteLine(string.Format("  <object id=\"{0}\">", assId));
-                    sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}\"/>", name));
-                    sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", plate2RingId));
-                    sw.WriteLine(string.Format("      <metadata key=\"name\" value=\"{0}\"/>", twoColorPaint != null ? "ring_cift_renk" : "ring_whole"));
-                    sw.WriteLine("      <metadata key=\"extruder\" value=\"1\"/>");
-                    sw.WriteLine("    </part>");
-                    sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", textObjId));
-                    sw.WriteLine(string.Format("      <metadata key=\"name\" value=\"text_{0}\"/>", MakeSafeFileName(labels[i])));
-                    sw.WriteLine("      <metadata key=\"extruder\" value=\"3\"/>");
-                    sw.WriteLine("    </part>");
-                    sw.WriteLine("  </object>");
+                        sw.WriteLine(string.Format("  <object id=\"{0}\">", assId));
+                        sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}\"/>", name));
+                        sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", plate2RingId));
+                        sw.WriteLine(string.Format("      <metadata key=\"name\" value=\"{0}\"/>", twoColorPaint != null ? "ring_cift_renk" : "ring_whole"));
+                        sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", palette.DualBotExt));
+                        sw.WriteLine("    </part>");
+                        sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", textObjId));
+                        sw.WriteLine(string.Format("      <metadata key=\"name\" value=\"text_{0}\"/>", MakeSafeFileName(labels[i])));
+                        sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", palette.DualTextExt));
+                        sw.WriteLine("    </part>");
+                        sw.WriteLine("  </object>");
+                    }
                 }
 
                 sw.WriteLine("  <plate>");
                 sw.WriteLine("    <metadata key=\"plater_id\" value=\"1\"/>");
                 sw.WriteLine("    <metadata key=\"plater_name\" value=\"1-Duz Renk\"/>");
                 sw.WriteLine("    <metadata key=\"locked\" value=\"false\"/>");
-                sw.WriteLine("    <metadata key=\"filament_maps\" value=\"1 3\"/>");
+                sw.WriteLine(string.Format("    <metadata key=\"filament_maps\" value=\"{0}\"/>", fmapStr));
                 sw.WriteLine("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>");
                 sw.WriteLine("    <metadata key=\"top_file\" value=\"Metadata/top_1.png\"/>");
                 sw.WriteLine("    <metadata key=\"pick_file\" value=\"Metadata/pick_1.png\"/>");
@@ -3594,24 +4319,27 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 }
                 sw.WriteLine("  </plate>");
 
-                sw.WriteLine("  <plate>");
-                sw.WriteLine("    <metadata key=\"plater_id\" value=\"2\"/>");
-                sw.WriteLine("    <metadata key=\"plater_name\" value=\"2-Cift Renk\"/>");
-                sw.WriteLine("    <metadata key=\"locked\" value=\"false\"/>");
-                sw.WriteLine("    <metadata key=\"filament_maps\" value=\"1 2 3\"/>");
-                sw.WriteLine("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>");
-                sw.WriteLine("    <metadata key=\"top_file\" value=\"Metadata/top_1.png\"/>");
-                sw.WriteLine("    <metadata key=\"pick_file\" value=\"Metadata/pick_1.png\"/>");
-                for (int i = 0; i < count; i++)
+                if (isDualPlate)
                 {
-                    int assId = 4 + 2 * count + i;
-                    sw.WriteLine("    <model_instance>");
-                    sw.WriteLine(string.Format("      <metadata key=\"object_id\" value=\"{0}\"/>", assId));
-                    sw.WriteLine("      <metadata key=\"instance_id\" value=\"0\"/>");
-                    sw.WriteLine(string.Format("      <metadata key=\"identify_id\" value=\"{0}\"/>", 100 + assId));
-                    sw.WriteLine("    </model_instance>");
+                    sw.WriteLine("  <plate>");
+                    sw.WriteLine("    <metadata key=\"plater_id\" value=\"2\"/>");
+                    sw.WriteLine("    <metadata key=\"plater_name\" value=\"2-Cift Renk\"/>");
+                    sw.WriteLine("    <metadata key=\"locked\" value=\"false\"/>");
+                    sw.WriteLine(string.Format("    <metadata key=\"filament_maps\" value=\"{0}\"/>", fmapStr));
+                    sw.WriteLine("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>");
+                    sw.WriteLine("    <metadata key=\"top_file\" value=\"Metadata/top_1.png\"/>");
+                    sw.WriteLine("    <metadata key=\"pick_file\" value=\"Metadata/pick_1.png\"/>");
+                    for (int i = 0; i < count; i++)
+                    {
+                        int assId = 4 + 2 * count + i;
+                        sw.WriteLine("    <model_instance>");
+                        sw.WriteLine(string.Format("      <metadata key=\"object_id\" value=\"{0}\"/>", assId));
+                        sw.WriteLine("      <metadata key=\"instance_id\" value=\"0\"/>");
+                        sw.WriteLine(string.Format("      <metadata key=\"identify_id\" value=\"{0}\"/>", 100 + assId));
+                        sw.WriteLine("    </model_instance>");
+                    }
+                    sw.WriteLine("  </plate>");
                 }
-                sw.WriteLine("  </plate>");
 
                 sw.WriteLine("  <assemble>");
                 for (int i = 0; i < count; i++)
@@ -3626,298 +4354,26 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                         assId, dynZScale, posX, posY, seqPosZ));
                 }
 
-                for (int i = 0; i < count; i++)
+                if (isDualPlate)
                 {
-                    int assId = 4 + 2 * count + i;
-                    int row = i / cols;
-                    int col = i % cols;
-                    double posX = startX2 + col * stepX;
-                    double posY = startY2 + row * stepY;
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                        "   <assemble_item object_id=\"{0}\" instance_id=\"0\" transform=\"0.8209808 0.5709558 0 -0.5709558 0.8209808 0 0 0 {1:F6} {2:F6} {3:F6} {4:F6}\" offset=\"0 0 0.6118\" />",
-                        assId, dynZScale, posX, posY, seqPosZ));
+                    for (int i = 0; i < count; i++)
+                    {
+                        int assId = 4 + 2 * count + i;
+                        int row = i / cols;
+                        int col = i % cols;
+                        double posX = startX2 + col * stepX;
+                        double posY = startY2 + row * stepY;
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture,
+                            "   <assemble_item object_id=\"{0}\" instance_id=\"0\" transform=\"0.8209808 0.5709558 0 -0.5709558 0.8209808 0 0 0 {1:F6} {2:F6} {3:F6} {4:F6}\" offset=\"0 0 0.6118\" />",
+                            assId, dynZScale, posX, posY, seqPosZ));
+                    }
                 }
                 sw.WriteLine("  </assemble>");
                 sw.WriteLine("</config>");
             }
 
             // 7. Slicer ve Filament Ayarları
-            fullLog(string.Format("[5/5] Dilimleme parametreleri ({0}) ve 3 renkli {1} profili yapılandırılıyor...", isFastSpeed ? "HIZLI BASKI" : "YAVAŞ BASKI", matType));
-            string filProfileName = string.Format("Generic {0} (Klips)({1})", matType, Path.GetFileName(output3mf));
-            string inheritsFil = isPla ? "Generic PLA" : "Generic PETG";
-
-            string sOuterWallSpeed = isFastSpeed ? "80" : "30";
-            string sInnerWallSpeed = isFastSpeed ? "300" : "45";
-            string sSmallPerimeterSpeed = isFastSpeed ? "50" : "20";
-            string sSparseInfillSpeed = isFastSpeed ? "270" : "50";
-            string sTopSurfaceSpeed = isFastSpeed ? "200" : "30";
-            string sInitialLayerSpeed = isFastSpeed ? "50" : "18";
-            string sInitialLayerInfillSpeed = isFastSpeed ? "105" : "25";
-            string sTravelSpeed = isFastSpeed ? "500" : "250";
-            string sInitialLayerTravelSpeed = isFastSpeed ? "500" : "150";
-
-            string nozzleTemp = isPla ? "205" : "240";
-            string nozzleInitialTemp = isPla ? "215" : "235";
-            string rangeHigh = isPla ? "230" : "250";
-            string rangeLow = isPla ? "190" : "220";
-            string bedTemp = isPla ? (isFastSpeed ? "65" : "60") : "75";
-            string bedInitialTemp = isPla ? "65" : "80";
-            string retLength = "1.0";
-            string retSpeed = "45";
-            string deretSpeed = "40";
-            string wipeDist = "3";
-            string fanMin = isPla ? "100" : "10";
-            string fanMax = isPla ? "100" : "60";
-            string flowRatio = "0.98";
-            string maxVolSpeed = isPla ? "16" : "12";
-
-            string layerHeightStr = layerHeight.ToString("F2", CultureInfo.InvariantCulture);
-            string procInherits = "fdm_process_U1_" + layerHeightStr;
-            string settingIdStr = (Math.Abs(layerHeight - 0.16) < 0.01) ? "GP107" : "GP004";
-            string btmShell = (layerHeight >= 0.15) ? "4" : "5";
-            string topShell = (Math.Abs(layerHeight - 0.16) < 0.01) ? "6" : "5";
-            string topThick = (layerHeight >= 0.15) ? "1.0" : "0.6";
-            string procName = isFastSpeed 
-                ? string.Format("{0}mm Standard @Snapmaker U1 (0.4 nozzle)", layerHeightStr) 
-                : string.Format("{0}mm Color Mixing @Snapmaker U1 (0.4 nozzle)", layerHeightStr);
-
-            Action<string> updateProcess = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "name", procName);
-                json = SetJsonVal(json, "print_settings_id", procName);
-                json = SetJsonArray(json, "compatible_printers", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "from", "project");
-                json = SetJsonVal(json, "inherits", procInherits);
-                json = SetJsonVal(json, "layer_height", layerHeightStr);
-                json = SetJsonVal(json, "initial_layer_print_height", "0.20");
-                json = SetJsonVal(json, "bottom_shell_layers", btmShell);
-                json = SetJsonVal(json, "top_shell_layers", topShell);
-                json = SetJsonVal(json, "top_shell_thickness", topThick);
-                json = SetJsonVal(json, "support_top_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "support_bottom_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "wall_generator", "classic");
-                json = SetJsonVal(json, "detect_thin_wall", "0");
-                json = SetJsonVal(json, "enable_arc_fitting", "0");
-                json = SetJsonVal(json, "line_width", "0.42");
-                json = SetJsonVal(json, "outer_wall_line_width", "0.42");
-                json = SetJsonVal(json, "inner_wall_line_width", "0.45");
-                json = SetJsonVal(json, "initial_layer_line_width", "0.50");
-                json = SetJsonVal(json, "wall_loops", "2");
-                json = SetJsonVal(json, "sparse_infill_density", "100%");
-                json = SetJsonVal(json, "sparse_infill_pattern", "rectilinear");
-                json = SetJsonVal(json, "outer_wall_speed", sOuterWallSpeed);
-                json = SetJsonVal(json, "inner_wall_speed", sInnerWallSpeed);
-                json = SetJsonVal(json, "small_perimeter_speed", sSmallPerimeterSpeed);
-                json = SetJsonVal(json, "sparse_infill_speed", sSparseInfillSpeed);
-                json = SetJsonVal(json, "top_surface_speed", sTopSurfaceSpeed);
-                json = SetJsonVal(json, "initial_layer_speed", sInitialLayerSpeed);
-                json = SetJsonVal(json, "initial_layer_infill_speed", sInitialLayerInfillSpeed);
-                json = SetJsonVal(json, "travel_speed", sTravelSpeed);
-                json = SetJsonVal(json, "initial_layer_travel_speed", sInitialLayerTravelSpeed);
-                json = SetJsonVal(json, "reduce_infill_retraction", "0");
-                json = SetJsonVal(json, "seam_position", "back");
-                json = SetJsonVal(json, "wipe_on_loops", "1");
-                json = SetJsonVal(json, "role_based_wipe_speed", "1");
-
-                // Auto brim (Kullanıcı talebi: outer 2mm / 0.14 gap)
-                json = SetJsonVal(json, "brim_type", "outer_only");
-                json = SetJsonVal(json, "brim_width", "2");
-                json = SetJsonVal(json, "brim_object_gap", "0.14");
-                json = SetJsonVal(json, "enable_auto_brim", "0");
-                json = SetJsonVal(json, "elefant_foot_compensation", "0");
-                if (json.Contains("brim_object_gap;brim_width;"))
-                {
-                    json = json.Replace("brim_object_gap;brim_width;", "brim_object_gap;brim_type;brim_width;");
-                }
-
-                // Prime tower (Resmi Snapmaker U1 çoklu kafa: kaburgalı 30mm kule, 5mm brim, %120 aralık, 27mm3 prime)
-                json = ApplyU1PrimeTowerProcessSettings(json, true);
-
-                // İpliklenme ve duvar aşma önleme (Dış hatlardan kestirme geçişi engeller)
-                json = SetJsonVal(json, "reduce_crossing_wall", "1");
-                json = SetJsonVal(json, "max_travel_detour_distance", "30");
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateConfig = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "print_settings_id", procName);
-                json = SetJsonVal(json, "name", procName);
-                json = SetJsonVal(json, "setting_id", settingIdStr);
-                json = SetJsonVal(json, "inherits", procInherits);
-                json = SetJsonVal(json, "layer_height", layerHeightStr);
-                json = SetJsonVal(json, "initial_layer_print_height", "0.20");
-                json = SetJsonVal(json, "bottom_shell_layers", btmShell);
-                json = SetJsonVal(json, "top_shell_layers", topShell);
-                json = SetJsonVal(json, "top_shell_thickness", topThick);
-                json = SetJsonVal(json, "support_top_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "support_bottom_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "wall_generator", "classic");
-                json = SetJsonVal(json, "detect_thin_wall", "0");
-                json = SetJsonVal(json, "enable_arc_fitting", "0");
-                json = SetJsonVal(json, "line_width", "0.42");
-                json = SetJsonVal(json, "outer_wall_line_width", "0.42");
-                json = SetJsonVal(json, "inner_wall_line_width", "0.45");
-                json = SetJsonVal(json, "initial_layer_line_width", "0.50");
-                json = SetJsonVal(json, "wall_loops", "2");
-                json = SetJsonVal(json, "sparse_infill_density", "100%");
-                json = SetJsonVal(json, "sparse_infill_pattern", "rectilinear");
-                json = SetJsonVal(json, "outer_wall_speed", sOuterWallSpeed);
-                json = SetJsonVal(json, "inner_wall_speed", sInnerWallSpeed);
-                json = SetJsonVal(json, "small_perimeter_speed", sSmallPerimeterSpeed);
-                json = SetJsonVal(json, "sparse_infill_speed", sSparseInfillSpeed);
-                json = SetJsonVal(json, "top_surface_speed", sTopSurfaceSpeed);
-                json = SetJsonVal(json, "initial_layer_speed", sInitialLayerSpeed);
-                json = SetJsonVal(json, "initial_layer_infill_speed", sInitialLayerInfillSpeed);
-                json = SetJsonVal(json, "travel_speed", sTravelSpeed);
-                json = SetJsonVal(json, "initial_layer_travel_speed", sInitialLayerTravelSpeed);
-                json = SetJsonVal(json, "reduce_infill_retraction", "0");
-                json = SetJsonVal(json, "seam_position", "back");
-                json = SetJsonVal(json, "wipe_on_loops", "1");
-                json = SetJsonVal(json, "role_based_wipe_speed", "1");
-
-                // Auto brim (Kullanıcı talebi: outer 2mm / 0.14 gap)
-                json = SetJsonVal(json, "brim_type", "outer_only");
-                json = SetJsonVal(json, "brim_width", "2");
-                json = SetJsonVal(json, "brim_object_gap", "0.14");
-                json = SetJsonVal(json, "enable_auto_brim", "0");
-                json = SetJsonVal(json, "elefant_foot_compensation", "0");
-
-                // Prime tower (Resmi Snapmaker U1 çoklu kafa kulesi + çakışmasız yatak konumu)
-                json = ApplyU1PrimeTowerProcessSettings(json, false);
-                json = ApplyU1PrimeTowerMachineSettings(json);
-                json = ApplyU1PrimeTowerFilamentSettings(json, 3, isPla);
-                json = SetJsonArray(json, "wipe_tower_x", "25", "25");
-                json = SetJsonArray(json, "wipe_tower_y", "195", "195");
-
-                // İpliklenme ve duvar aşma önleme
-                json = SetJsonVal(json, "reduce_crossing_wall", "1");
-                json = SetJsonVal(json, "max_travel_detour_distance", "30");
-
-                // TAM 3 Renk: 1=Renk1, 2=Renk2, 3=Renk3 (Kesinlikle 4. renk / sabit siyah YOK)
-                json = SetJsonArray(json, "filament_colour", color1Hex, color2Hex, color3Hex);
-                json = SetJsonArray(json, "filament_type", matType, matType, matType);
-                json = SetJsonArray(json, "filament_settings_id", filProfileName, filProfileName, filProfileName);
-                json = SetJsonArray(json, "nozzle_temperature", nozzleTemp, nozzleTemp, nozzleTemp);
-                json = SetJsonArray(json, "nozzle_temperature_initial_layer", nozzleInitialTemp, nozzleInitialTemp, nozzleInitialTemp);
-                json = SetJsonArray(json, "nozzle_temperature_range_high", rangeHigh, rangeHigh, rangeHigh);
-                json = SetJsonArray(json, "nozzle_temperature_range_low", rangeLow, rangeLow, rangeLow);
-                json = SetJsonArray(json, "hot_plate_temp", bedTemp, bedTemp, bedTemp);
-                json = SetJsonArray(json, "hot_plate_temp_initial_layer", bedInitialTemp, bedInitialTemp, bedInitialTemp);
-                json = SetJsonArray(json, "textured_plate_temp", bedTemp, bedTemp, bedTemp);
-                json = SetJsonArray(json, "textured_plate_temp_initial_layer", bedInitialTemp, bedInitialTemp, bedInitialTemp);
-                json = SetJsonArray(json, "filament_max_volumetric_speed", maxVolSpeed, maxVolSpeed, maxVolSpeed);
-                json = SetJsonArray(json, "fan_min_speed", fanMin, fanMin, fanMin);
-                json = SetJsonArray(json, "fan_max_speed", fanMax, fanMax, fanMax);
-                json = SetJsonArray(json, "filament_flow_ratio", flowRatio, flowRatio, flowRatio);
-                json = SetJsonArray(json, "filament_retraction_length", retLength, retLength, retLength);
-                json = SetJsonArray(json, "filament_retraction_speed", retSpeed, retSpeed, retSpeed);
-                json = SetJsonArray(json, "filament_deretraction_speed", deretSpeed, deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "filament_retract_when_changing_layer", "1", "1", "1");
-                json = SetJsonArray(json, "filament_wipe", "1", "1", "1");
-                json = SetJsonArray(json, "filament_wipe_distance", wipeDist, wipeDist, wipeDist);
-                json = SetJsonArray(json, "retraction_length", retLength, retLength, retLength);
-                json = SetJsonArray(json, "retraction_speed", retSpeed, retSpeed, retSpeed);
-                json = SetJsonArray(json, "deretraction_speed", deretSpeed, deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "retract_before_wipe", "70%", "70%", "70%");
-                json = SetJsonArray(json, "wipe", "1", "1", "1");
-                json = SetJsonArray(json, "wipe_distance", wipeDist, wipeDist, wipeDist);
-                json = SetJsonArray(json, "z_hop", "0", "0", "0");
-
-                // Renk Geçiş Hacimleri (3x3 Flush & Purge Matrisi - Tam 3 Renk İçin Optimize Edildi)
-                json = SetJsonArray(json, "flush_volumes_matrix", 
-                    "0",   "180", "280",
-                    "280", "0",   "280",
-                    "220", "220", "0");
-                json = SetJsonArray(json, "flush_volumes_vector", "180", "280", "220");
-                json = SetJsonArray(json, "wiping_volumes_extruders", "180", "280", "220");
-                json = SetJsonVal(json, "flush_multiplier", "1");
-
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateFilament = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonArray(json, "filament_settings_id", filProfileName);
-                json = SetJsonVal(json, "name", filProfileName);
-                json = SetJsonVal(json, "from", "project");
-                json = SetJsonVal(json, "inherits", inheritsFil);
-                json = SetJsonArray(json, "filament_type", matType);
-                json = SetJsonArray(json, "filament_vendor", "Generic");
-                json = SetJsonArray(json, "nozzle_temperature", nozzleTemp);
-                json = SetJsonArray(json, "nozzle_temperature_initial_layer", nozzleInitialTemp);
-                json = SetJsonArray(json, "nozzle_temperature_range_high", rangeHigh);
-                json = SetJsonArray(json, "nozzle_temperature_range_low", rangeLow);
-                json = SetJsonArray(json, "hot_plate_temp", bedTemp);
-                json = SetJsonArray(json, "hot_plate_temp_initial_layer", bedInitialTemp);
-                json = SetJsonArray(json, "textured_plate_temp", bedTemp);
-                json = SetJsonArray(json, "textured_plate_temp_initial_layer", bedInitialTemp);
-                json = SetJsonArray(json, "filament_max_volumetric_speed", maxVolSpeed);
-                json = SetJsonArray(json, "fan_min_speed", fanMin);
-                json = SetJsonArray(json, "fan_max_speed", fanMax);
-                json = SetJsonArray(json, "filament_flow_ratio", flowRatio);
-                json = SetJsonArray(json, "filament_retraction_length", retLength);
-                json = SetJsonArray(json, "filament_retraction_speed", retSpeed);
-                json = SetJsonArray(json, "filament_deretraction_speed", deretSpeed);
-                json = SetJsonArray(json, "filament_retract_when_changing_layer", "1");
-                json = SetJsonArray(json, "filament_wipe", "1");
-                json = SetJsonArray(json, "filament_wipe_distance", wipeDist);
-                json = SetJsonArray(json, "filament_retract_before_wipe", "70%");
-                json = SetJsonArray(json, "filament_z_hop", "0");
-                json = ApplyU1PrimeTowerFilamentSettings(json, 1, isPla);
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateMachine = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "name", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "printer_model", "Snapmaker U1");
-                json = SetJsonVal(json, "printer_settings_id", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "from", "project");
-                json = SetJsonVal(json, "default_print_profile", procName);
-                json = SetJsonArray(json, "compatible_printers", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonArray(json, "default_filament_profile", filProfileName, filProfileName, filProfileName);
-                json = SetJsonArray(json, "retraction_length", retLength, retLength, retLength, retLength);
-                json = SetJsonArray(json, "retraction_speed", retSpeed, retSpeed, retSpeed, retSpeed);
-                json = SetJsonArray(json, "deretraction_speed", deretSpeed, deretSpeed, deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "retract_before_wipe", "70%", "70%", "70%", "70%");
-                json = SetJsonArray(json, "wipe", "1", "1", "1", "1");
-                json = SetJsonArray(json, "wipe_distance", wipeDist, wipeDist, wipeDist, wipeDist);
-                json = SetJsonArray(json, "z_hop", "0", "0", "0", "0");
-                json = SetJsonArray(json, "retract_when_changing_layer", "1", "1", "1", "1");
-                json = ApplyU1PrimeTowerMachineSettings(json);
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            updateProcess(Path.Combine(tempDir, "Metadata", "process_settings_1.config"));
-            updateConfig(Path.Combine(tempDir, "Metadata", "project_settings.config"));
-            updateFilament(Path.Combine(tempDir, "Metadata", "filament_settings_1.config"));
-            updateFilament(Path.Combine(tempDir, "Metadata", "filament_settings_2.config"));
-
-            // 3. filament config oluştur (Varsa 1'den kopyala ve güncelle)
-            string fil1Path = Path.Combine(tempDir, "Metadata", "filament_settings_1.config");
-            string fil3Path = Path.Combine(tempDir, "Metadata", "filament_settings_3.config");
-            if (File.Exists(fil1Path))
-            {
-                File.Copy(fil1Path, fil3Path, true);
-            }
-            updateFilament(fil3Path);
-            updateMachine(Path.Combine(tempDir, "Metadata", "machine_settings_1.config"));
-
-            // 4..16 gereksiz filamentleri sil (Projeyi TAM 3 RENK ile sınırla)
-            for (int fi = 4; fi <= 16; fi++)
-            {
-                string extraFil = Path.Combine(tempDir, "Metadata", string.Format("filament_settings_{0}.config", fi));
-                if (File.Exists(extraFil)) File.Delete(extraFil);
-            }
+            ApplyProjectSlicingSettings(tempDir, output3mf, matType, speedProfile, layerHeight, palette, fullLog, noBrim);
 
             // JSON Metadata kaydet
             RingConfig seqCfg = new RingConfig();
@@ -3934,9 +4390,16 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             seqCfg.EmbossMm = embossMm;
             seqCfg.EmbedMm = embedMm;
             seqCfg.OverhangChamferDeg = DefaultOverhangChamferDeg;
+            seqCfg.ModelHeightMm = modelHeightMm;
             seqCfg.Material = material;
-            seqCfg.Color1Hex = color1Hex;
-            seqCfg.Color2Hex = color2Hex;
+            seqCfg.SpeedProfile = isFastSpeed ? "fast" : "slow";
+            seqCfg.Color1Hex = dualBot;
+            seqCfg.Color2Hex = dualTop;
+            seqCfg.FlatBgColorHex = flatBg;
+            seqCfg.FlatTextColorHex = flatText;
+            seqCfg.DualBotColorHex = dualBot;
+            seqCfg.DualTopColorHex = dualTop;
+            seqCfg.DualTextColorHex = dualText;
             seqCfg.CreatedDate = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
             string configJsonPath = Path.Combine(tempDir, "Metadata", "pigeon_ring_config.json");
@@ -3998,51 +4461,627 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         }
     }
 
-    /// <summary>OrcaSlicer paint_color kodu: extruder 1="4", 2="8", 3="0C", 4="1C" ...</summary>
-    /// <summary>Toplu üretim sırası: renk çifti, sonra isim, sonra adet. Her eleman { isimIdx, çiftIdx }.</summary>
-    public static List<int[]> BuildBatchInstances(int nNames, List<int[]> combos)
+    // ==========================================
+    // 6. CORE 3MF GENERATION ENGINE (İSİMLİ KLİPS & MARKA TİPİ)
+    // ==========================================
+    public static bool ExecuteGeneration(string topText, string botText, string backup3mf, string output3mf, 
+                                         double embossMm, double embedMm, 
+                                         string fontTop, string fontBot, 
+                                         double textHeightTopMm, double textHeightBotMm, 
+                                         double charGapTopMm, double charGapBotMm, 
+                                         double widthScaleTop, double widthScaleBot,
+                                         Action<string> log, string material = "PLA",
+                                         string color1Hex = "#FFFF00", string color2Hex = "#FF0000",
+                                         double stretchTop = 100.0, double stretchBot = 100.0,
+                                         bool isMarkaTipi = false,
+                                         string speedProfile = "fast",
+                                         bool useTurkishFix = true,
+                                         bool autoSpread = false,
+                                         bool autoSpreadBot = false,
+                                         double modelHeightMm = 9.00,
+                                         string flatBgColorHex = null,
+                                         string flatTextColorHex = null,
+                                         string dualTextColorHex = null,
+                                         bool noBrim = false,
+                                         double layerHeight = -1.0)
     {
-        List<int[]> instances = new List<int[]>();
-        for (int c = 0; c < combos.Count; c++)
-            for (int n = 0; n < nNames; n++)
-                for (int q = 0; q < combos[c][2]; q++)
-                    instances.Add(new int[] { n, c });
-        return instances;
-    }
-
-    /// <summary>Tabla içi ızgara yerleşimi (tabla koordinatında, mm). Hem üretim hem önizleme bunu kullanır.</summary>
-    public static void ComputeBatchLayout(int count, int perPlate, out double[] lx, out double[] ly, out int[] plateOf)
-    {
-        const double stepXY = 20.0;
-        if (perPlate < 1) perPlate = 40;
-        lx = new double[count]; ly = new double[count]; plateOf = new int[count];
-        int plateCount = (count + perPlate - 1) / perPlate;
-        for (int p = 0; p < plateCount; p++)
+        string logPath = Path.Combine(GetAppDataDir(), "generator.log");
+        Action<string> fullLog = s =>
         {
-            int first = p * perPlate;
-            int nOn = Math.Min(perPlate, count - first);
-            int cols = Math.Max(4, (int)Math.Ceiling(Math.Sqrt(nOn * 1.3)));
-            int rows = (nOn + cols - 1) / cols;
-            double sx = 135.0 - (cols - 1) * stepXY * 0.5;
-            double sy = 130.0 - (rows - 1) * stepXY * 0.5;
-            for (int k = 0; k < nOn; k++)
+            try { File.AppendAllText(logPath, s + "\r\n", Encoding.UTF8); } catch { }
+            if (log != null) log(s);
+            try { Console.WriteLine(s); } catch { }
+        };
+
+        try
+        {
+            if (string.IsNullOrEmpty(fontTop)) fontTop = "Trebuchet MS";
+            if (string.IsNullOrEmpty(fontBot)) fontBot = fontTop;
+
+            modelHeightMm = NormalizeModelHeightMm(modelHeightMm);
+            bool isDualPlate = modelHeightMm > 5.0;
+            double bandMm = isDualPlate ? modelHeightMm * 0.5 : modelHeightMm;
+            double maxBandTextMm = ComputeSafeMaxTextMm(bandMm);
+
+            string flatBg = NormalizeHexColor(string.IsNullOrEmpty(flatBgColorHex) ? color1Hex : flatBgColorHex);
+            string flatText = NormalizeHexColor(string.IsNullOrEmpty(flatTextColorHex) ? color2Hex : flatTextColorHex);
+            string dualBot = NormalizeHexColor(color1Hex);
+            string dualTop = NormalizeHexColor(color2Hex);
+            bool hasExplicitDualText = !string.IsNullOrEmpty(dualTextColorHex) && !string.Equals(dualTextColorHex, "CROSS", StringComparison.OrdinalIgnoreCase);
+            string dualText = hasExplicitDualText ? NormalizeHexColor(dualTextColorHex) : dualBot;
+
+            FilamentPaletteResult palette = BuildFilamentPalette(isDualPlate, flatBg, flatText, dualBot, dualTop, dualText);
+            if (palette.TooManyColors)
             {
-                lx[first + k] = sx + (k % cols) * stepXY;
-                ly[first + k] = sy + (k / cols) * stepXY;
-                plateOf[first + k] = p;
+                fullLog(string.Format("HATA: Snapmaker U1 en fazla 4 renk destekler! Şu anda {0} farklı renk seçili ({1}). Lütfen renk sayısını 4 veya altına düşürün.",
+                    palette.Colors.Count, string.Join(", ", palette.Colors.ToArray())));
+                return false;
             }
+
+            bool isPlaPlus = IsPlaPlusMaterial(material);
+            bool isPla = isPlaPlus || string.Equals(material, "PLA", StringComparison.OrdinalIgnoreCase);
+            bool isPetgFast = string.Equals(material, "PETG HIZLI", StringComparison.OrdinalIgnoreCase);
+            string matType = isPlaPlus ? "PLA (3 Duvar)" : (isPla ? "PLA" : (isPetgFast ? "PETG HIZLI" : "PETG"));
+            bool isFastSpeed = string.Equals(speedProfile, "fast", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(speedProfile);
+
+            topText = ConvertSpecialTurkishUpperLetters(topText, useTurkishFix);
+            botText = ConvertSpecialTurkishUpperLetters(botText, useTurkishFix);
+            string dOnly = "";
+            foreach (char c in botText) if (char.IsDigit(c)) dOnly += c;
+            if (dOnly.Length == 10 || dOnly.Length == 11 || (dOnly.Length >= 12 && dOnly.StartsWith("90")) || dOnly.Length == 15)
+            {
+                botText = FormatPhoneNumber(dOnly);
+            }
+
+            fullLog(string.Format("=== {0} {1} 3MF Üretici Başlatıldı ===", isMarkaTipi ? "MARKA TİPİ (Dairesel Halka)" : "GÜVERCİN İSİMLİ KLİPS", isDualPlate ? "Çift Tablalı" : "Tek Tablalı"));
+            fullLog(string.Format("Tarih/Saat: {0}", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
+            fullLog(string.Format("Seçilen Malzeme (Filament): {0} | Model Yüksekliği: {1:F2} mm", matType, modelHeightMm));
+            fullLog(string.Format("Toplam Benzersiz Renk ({0}/4): {1}", palette.Colors.Count, string.Join(", ", palette.Colors.ToArray())));
+            fullLog(string.Format("Tabla 1 (Düz): Zemin={0} [E{1}] | Yazı={2} [E{3}]", flatBg, palette.FlatBgExt, flatText, palette.FlatTextExt));
+            if (isDualPlate)
+                fullLog(string.Format("Tabla 2 (Çift Şerit): Alt Şerit/Üst Yazı={0} [E{1}] | Üst Şerit/Alt Yazı={2} [E{3}]",
+                    dualBot, palette.DualBotExt, dualTop, palette.DualTopExt));
+            fullLog(string.Format("Baskı Hız Profili: {0} ({1})", isFastSpeed ? "HIZLI BASKI" : "YAVAŞ BASKI", isFastSpeed ? "Standart Hızlar: 50 / 80 / 300 mm/s" : "Güvenli İlk Katman: 18 / 30 / 45 mm/s"));
+            fullLog(string.Format(isDualPlate ? "Üst Yazı: '{0}' (Font: {1}, Boy: {2:F2}mm, Dikey: %{3:0}, Gap: {4:F2}mm, Boldness: {5:F2}mm)" : "Ortalı Tek Yazı: '{0}' (Font: {1}, Boy: {2:F2}mm, Dikey: %{3:0}, Gap: {4:F2}mm, Boldness: {5:F2}mm)", topText, fontTop, textHeightTopMm, stretchTop, charGapTopMm, widthScaleTop));
+            if (isDualPlate)
+                fullLog(string.Format("Alt Yazı: '{0}' (Font: {1}, Boy: {2:F2}mm, Dikey: %{3:0}, Gap: {4:F2}mm, Boldness: {5:F2}mm)", botText, fontBot, textHeightBotMm, stretchBot, charGapBotMm, widthScaleBot));
+            fullLog(string.Format("Geometri: Emboss={0:F2}mm, Embed={1:F2}mm, Toplam Yükseklik={2:F2}mm (Z=0.00mm Tabla)", embossMm, embedMm, modelHeightMm));
+            fullLog(DefaultOverhangChamferDeg > 0.0
+                ? string.Format(CultureInfo.InvariantCulture, "Sarkma Önleyici Pah: {0:0}° (harf alt kenarları eğimli, desteksiz basılır)", DefaultOverhangChamferDeg)
+                : "Sarkma Önleyici Pah: KAPALI (radyal yan duvarlar)");
+
+            if (!File.Exists(backup3mf))
+            {
+                fullLog(string.Format("HATA: Şablon dosya bulunamadı: {0}", backup3mf));
+                return false;
+            }
+
+            RingConfig currentConfig = new RingConfig();
+            currentConfig.Mode = isMarkaTipi ? GeneratorMode.MarkaTipi : GeneratorMode.IsimliKlips;
+            currentConfig.TopText = topText;
+            currentConfig.BotText = botText;
+            currentConfig.FontTop = fontTop;
+            currentConfig.FontBot = fontBot;
+            currentConfig.TextHeightTopMm = textHeightTopMm;
+            currentConfig.CharGapTopMm = charGapTopMm;
+            currentConfig.WidthScaleTop = widthScaleTop;
+            currentConfig.StretchTop = stretchTop;
+            currentConfig.TextHeightBotMm = textHeightBotMm;
+            currentConfig.CharGapBotMm = charGapBotMm;
+            currentConfig.WidthScaleBot = widthScaleBot;
+            currentConfig.StretchBot = stretchBot;
+            currentConfig.EmbossMm = embossMm;
+            currentConfig.EmbedMm = embedMm;
+            currentConfig.OverhangChamferDeg = DefaultOverhangChamferDeg;
+            currentConfig.ModelHeightMm = modelHeightMm;
+            currentConfig.Material = matType;
+            currentConfig.SpeedProfile = isFastSpeed ? "fast" : "slow";
+            currentConfig.NoBrim = noBrim;
+            currentConfig.SeqLayerHeight = (layerHeight > 0.05) ? layerHeight : (isPetgFast ? 0.16 : 0.12);
+            currentConfig.Color1Hex = dualBot;
+            currentConfig.Color2Hex = dualTop;
+            currentConfig.FlatBgColorHex = flatBg;
+            currentConfig.FlatTextColorHex = flatText;
+            currentConfig.DualBotColorHex = dualBot;
+            currentConfig.DualTopColorHex = dualTop;
+            currentConfig.DualTextColorHex = dualText;
+            currentConfig.CreatedDate = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+
+            // Extract template ring XML
+            fullLog("[1/5] Şablon dosyasından halka geometrisi okunuyor...");
+            string ringXml = "";
+            using (ZipArchive zip = ZipFile.OpenRead(backup3mf))
+            {
+                foreach (var e in zip.Entries)
+                {
+                    if (e.FullName.EndsWith(".model", StringComparison.OrdinalIgnoreCase) && !e.FullName.Contains("3dmodel.model"))
+                    {
+                        using (StreamReader sr = new StreamReader(e.Open(), Encoding.UTF8))
+                        {
+                            ringXml = sr.ReadToEnd();
+                        }
+                        break;
+                    }
+                }
+                if (string.IsNullOrEmpty(ringXml))
+                {
+                    var mEntry = zip.GetEntry("3D/3dmodel.model");
+                    if (mEntry != null)
+                    {
+                        using (StreamReader sr = new StreamReader(mEntry.Open(), Encoding.UTF8))
+                        {
+                            ringXml = sr.ReadToEnd();
+                        }
+                    }
+                }
+            }
+
+            if (string.IsNullOrEmpty(ringXml))
+            {
+                fullLog("HATA: Şablon zip içinde halka model XML verisi bulunamadı.");
+                return false;
+            }
+
+            // Ham tek parça gövdeyi oku, dinamik Z ölçeğini hesapla ve Use-Surface örnekleyici kur
+            SolidMesh wholeRing = ParseMeshFromModelXml(ringXml);
+            if (!isMarkaTipi)
+            {
+                int movedLock = RelaxClipLockGeometry(wholeRing, 1.0);
+                if (movedLock > 0)
+                    fullLog(string.Format("  -> Kilit geçme toleransı rahatlatıldı ({0} köşe, ~0.40 mm boşluk).", movedLock));
+            }
+            List<string> twoColorPaint = null;
+            SolidMesh twoColorRing = null;
+            if (isDualPlate && palette.DualTopExt != palette.DualBotExt)
+            {
+                twoColorRing = BuildTwoColorBody(wholeRing, out twoColorPaint, PaintCodeForExtruder(palette.DualTopExt));
+                fullLog(string.Format("Çift renk gövde: alt yarı E{0}, üst yarı E{1} (sınır tam orta yükseklikte, {2} -> {3} üçgen, gövde tek parça).",
+                    palette.DualBotExt, palette.DualTopExt, wholeRing.Triangles.Count, twoColorRing.Triangles.Count));
+            }
+            int plate2RingId = (twoColorRing != null) ? 2 : 1;
+            double origMinZ = double.MaxValue, origMaxZ = double.MinValue;
+            foreach (var v in wholeRing.Vertices) { if (v.z < origMinZ) origMinZ = v.z; if (v.z > origMaxZ) origMaxZ = v.z; }
+            double origH = (origMaxZ > origMinZ) ? (origMaxZ - origMinZ) : (isMarkaTipi ? 8.000 : 7.168);
+            double splitZ = (origMinZ + origMaxZ) * 0.5;
+            double dynZScale = modelHeightMm / origH;
+            double zHalfLocal = origH * 0.5;
+            double centerZTopLocal = isDualPlate ? (splitZ + zHalfLocal * 0.5) : splitZ;
+            double centerZBotLocal = splitZ - zHalfLocal * 0.5;
+            double compTz = isMarkaTipi ? 0.0 : -0.616014361;
+            double isimPosZ = -(origMinZ + compTz) * dynZScale;
+
+            RingSurfaceSampler surfaceSampler = new RingSurfaceSampler(wholeRing, 0.0, isMarkaTipi ? 0.0 : -0.2754);
+
+            fullLog(string.Format(CultureInfo.InvariantCulture, "[2/5] Tek parça {0:F2} mm gövde korunuyor (bölme yok)...", modelHeightMm));
+            fullLog(string.Format("  -> Tek Parça Gövde: {0} köşe, {1} üçgen | Z=[{2:F3}, {3:F3}] (dynZScale={4:F6})", wholeRing.Vertices.Count, wholeRing.Triangles.Count, origMinZ, origMaxZ, dynZScale));
+
+            // Generate cylindrical text meshes (Use-Surface + <= 0.15mm Per-Glyph)
+            fullLog("[3/5] Use-Surface silindirik kabartma yazı geometrisi üretiliyor...");
+            SolidMesh textTop, textBot = null;
+
+            if (isMarkaTipi)
+            {
+                const double maxSpanMarka = 310.0;
+                const double centerAngleMarka = 234.082;
+                LastTextFitNote = null;
+                textTop = GenerateDistributedCylindricalText(topText, fontTop, textHeightTopMm, centerZTopLocal, centerAngleMarka, embedMm, embossMm, dynZScale, charGapTopMm, 0, widthScaleTop, maxSpanMarka, stretchTop / 100.0, true, bandMm, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpread, maxBandTextMm);
+                if (LastTextFitNote != null) fullLog(LastTextFitNote);
+                if (isDualPlate)
+                {
+                    LastTextFitNote = null;
+                    textBot = GenerateDistributedCylindricalText(botText, fontBot, textHeightBotMm, centerZBotLocal, centerAngleMarka, embedMm, embossMm, dynZScale, charGapBotMm, 0, widthScaleBot, maxSpanMarka, stretchBot / 100.0, true, bandMm, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpreadBot, maxBandTextMm);
+                    if (LastTextFitNote != null) fullLog(LastTextFitNote);
+                }
+            }
+            else
+            {
+                const double maxSpanIsimli = 275.0;
+                const double centerAngleIsimli = 237.5;
+                LastTextFitNote = null;
+                textTop = GenerateDistributedCylindricalText(topText, fontTop, textHeightTopMm, centerZTopLocal, centerAngleIsimli, embedMm, embossMm, dynZScale, charGapTopMm, 0, widthScaleTop, maxSpanIsimli, stretchTop / 100.0, false, 0.0, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpread, maxBandTextMm);
+                if (LastTextFitNote != null) fullLog(LastTextFitNote);
+                if (isDualPlate)
+                {
+                    LastTextFitNote = null;
+                    textBot = GenerateDistributedCylindricalText(botText, fontBot, textHeightBotMm, centerZBotLocal, centerAngleIsimli, embedMm, embossMm, dynZScale, charGapBotMm, 0, widthScaleBot, maxSpanIsimli, stretchBot / 100.0, false, 0.0, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpreadBot, maxBandTextMm);
+                    if (LastTextFitNote != null) fullLog(LastTextFitNote);
+                }
+            }
+
+            double zMinTop = double.MaxValue, zMaxTop = double.MinValue;
+            foreach (var v in textTop.Vertices) { if (v.z < zMinTop) zMinTop = v.z; if (v.z > zMaxTop) zMaxTop = v.z; }
+            fullLog(string.Format("  -> DEBUG textTop Z bounds: min={0:F3}, max={1:F3}, center={2:F3}", zMinTop, zMaxTop, (zMinTop + zMaxTop) * 0.5));
+            fullLog(string.Format("  -> Üst Yazı '{0}': {1} köşe, {2} üçgen", topText, textTop.Vertices.Count, textTop.Triangles.Count));
+            if (textBot != null)
+            {
+                double zMinBot = double.MaxValue, zMaxBot = double.MinValue;
+                foreach (var v in textBot.Vertices) { if (v.z < zMinBot) zMinBot = v.z; if (v.z > zMaxBot) zMaxBot = v.z; }
+                fullLog(string.Format("  -> DEBUG textBot Z bounds: min={0:F3}, max={1:F3}, center={2:F3}", zMinBot, zMaxBot, (zMinBot + zMaxBot) * 0.5));
+                fullLog(string.Format("  -> Alt Yazı '{0}': {1} köşe, {2} üçgen", botText, textBot.Vertices.Count, textBot.Triangles.Count));
+            }
+
+            // Setup temporary build directory
+            fullLog(isDualPlate ? "[4/5] Multi-plate (Çift Tabla) 3MF proje yapısı inşa ediliyor..." : "[4/5] Tek tabla (Düz Renk) 3MF proje yapısı inşa ediliyor...");
+            string tempDir = Path.Combine(Path.GetTempPath(), "pigeon_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+
+            using (ZipArchive zip = ZipFile.OpenRead(backup3mf))
+            {
+                foreach (var e in zip.Entries)
+                {
+                    if (string.IsNullOrEmpty(e.Name) || e.FullName.EndsWith("/") || e.FullName.EndsWith(@"\"))
+                        continue;
+                    if (e.FullName.StartsWith("3D/Objects/", StringComparison.OrdinalIgnoreCase) ||
+                        e.FullName.StartsWith("3D/_rels/", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    string destPath = Path.Combine(tempDir, e.FullName.Replace('/', Path.DirectorySeparatorChar));
+                    Directory.CreateDirectory(Path.GetDirectoryName(destPath));
+                    e.ExtractToFile(destPath, true);
+                }
+            }
+
+            // Write 3D/3dmodel.model: Object 1=ring_whole, 2=ring_cift_renk, 4=text_top, 5=text_bot, 6=Plate1, 7=Plate2
+            string model3DPath = Path.Combine(tempDir, "3D", "3dmodel.model");
+            using (StreamWriter sw = new StreamWriter(model3DPath, false, Encoding.UTF8))
+            {
+                sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+                sw.WriteLine("<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">");
+                sw.WriteLine(" <metadata name=\"Application\">Snapmaker_Orca-1.10.1</metadata>");
+                sw.WriteLine(" <metadata name=\"Snapmaker_Orca:3mfVersion\">1</metadata>");
+                sw.WriteLine(string.Format(" <metadata name=\"PigeonRingConfig\">{0}</metadata>", System.Net.WebUtility.HtmlEncode(currentConfig.ToJson())));
+                sw.WriteLine(" <resources>");
+
+                // Object 1: ring_whole (Tabla 1, düz renk gövde, boyasız)
+                // Object 2: ring_cift_renk (Tabla 2, alt/üst şerit boyalı tek parça gövde - sadece çift renk tablada)
+                WriteRingObject(sw, 1, wholeRing, null);
+                if (twoColorRing != null)
+                    WriteRingObject(sw, 2, twoColorRing, twoColorPaint);
+
+                // Object 4: text_top
+                sw.WriteLine("  <object id=\"4\" type=\"model\">");
+                sw.WriteLine("   <mesh>");
+                sw.WriteLine("    <vertices>");
+                foreach (var v in textTop.Vertices)
+                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "     <vertex x=\"{0:F6}\" y=\"{1:F6}\" z=\"{2:F6}\"/>", v.x, v.y, v.z));
+                sw.WriteLine("    </vertices>");
+                sw.WriteLine("    <triangles>");
+                foreach (var t in textTop.Triangles)
+                    sw.WriteLine(string.Format("     <triangle v1=\"{0}\" v2=\"{1}\" v3=\"{2}\"/>", t.v1, t.v2, t.v3));
+                sw.WriteLine("    </triangles>");
+                sw.WriteLine("   </mesh>");
+                sw.WriteLine("  </object>");
+
+                // Object 5: text_bot (yalnızca çift tablada)
+                if (textBot != null)
+                {
+                    sw.WriteLine("  <object id=\"5\" type=\"model\">");
+                    sw.WriteLine("   <mesh>");
+                    sw.WriteLine("    <vertices>");
+                    foreach (var v in textBot.Vertices)
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "     <vertex x=\"{0:F6}\" y=\"{1:F6}\" z=\"{2:F6}\"/>", v.x, v.y, v.z));
+                    sw.WriteLine("    </vertices>");
+                    sw.WriteLine("    <triangles>");
+                    foreach (var t in textBot.Triangles)
+                        sw.WriteLine(string.Format("     <triangle v1=\"{0}\" v2=\"{1}\" v3=\"{2}\"/>", t.v1, t.v2, t.v3));
+                    sw.WriteLine("    </triangles>");
+                    sw.WriteLine("   </mesh>");
+                    sw.WriteLine("  </object>");
+                }
+
+                string compTransStr = isMarkaTipi
+                    ? "1 0 0 0 1 0 0 0 1 0 0 0"
+                    : string.Format(CultureInfo.InvariantCulture, "1 0 0 0 1 0 0 0 1 -0.237974882 -0.0705842972 {0:F9}", compTz);
+
+                // Object 6: Assembly (Tabla 1 - Düz Renk, Tek Parça Gövde)
+                sw.WriteLine("  <object id=\"6\" type=\"model\">");
+                sw.WriteLine("   <components>");
+                sw.WriteLine(string.Format("    <component objectid=\"1\" transform=\"{0}\"/>", compTransStr));
+                sw.WriteLine(string.Format("    <component objectid=\"4\" transform=\"{0}\"/>", compTransStr));
+                if (textBot != null)
+                    sw.WriteLine(string.Format("    <component objectid=\"5\" transform=\"{0}\"/>", compTransStr));
+                sw.WriteLine("   </components>");
+                sw.WriteLine("  </object>");
+
+                // Object 7: Assembly (Tabla 2 - Çift Renk Gövde)
+                if (isDualPlate)
+                {
+                    sw.WriteLine("  <object id=\"7\" type=\"model\">");
+                    sw.WriteLine("   <components>");
+                    sw.WriteLine(string.Format("    <component objectid=\"{0}\" transform=\"{1}\"/>", plate2RingId, compTransStr));
+                    sw.WriteLine(string.Format("    <component objectid=\"4\" transform=\"{0}\"/>", compTransStr));
+                    if (textBot != null)
+                        sw.WriteLine(string.Format("    <component objectid=\"5\" transform=\"{0}\"/>", compTransStr));
+                    sw.WriteLine("   </components>");
+                    sw.WriteLine("  </object>");
+                }
+                sw.WriteLine(" </resources>");
+
+                // Build Section: Tabla 1 (X ~135) ve Tabla 2 (X ~485)
+                sw.WriteLine(" <build>");
+                double mainXyScale = GetClipXyScale(modelHeightMm);
+                if (isMarkaTipi)
+                {
+                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "  <item objectid=\"6\" transform=\"{0:F8} {1:F9} 0 {2:F9} {0:F8} 0 0 0 {3:F6} 135.5 136.000001 {4:F6}\" printable=\"1\"/>",
+                        1.01230882 * mainXyScale, 0.733301334 * mainXyScale, -0.733301334 * mainXyScale, dynZScale, isimPosZ));
+                    if (isDualPlate)
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "  <item objectid=\"7\" transform=\"{0:F8} {1:F9} 0 {2:F9} {0:F8} 0 0 0 {3:F6} 485.5 136.000001 {4:F6}\" printable=\"1\"/>",
+                            1.01230882 * mainXyScale, 0.733301334 * mainXyScale, -0.733301334 * mainXyScale, dynZScale, isimPosZ));
+                }
+                else
+                {
+                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "  <item objectid=\"6\" transform=\"{0:F17} {1:F17} 0 {2:F17} {0:F17} 0 0 0 {3:F6} 160.40744893373503 135.99137609914587 {4:F8}\" printable=\"1\"/>",
+                        0.99526140220630832 * mainXyScale, 0.09723549392239929 * mainXyScale, -0.09723549392239929 * mainXyScale, dynZScale, isimPosZ));
+                    if (isDualPlate)
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "  <item objectid=\"7\" transform=\"{0:F17} {1:F17} 0 {2:F17} {0:F17} 0 0 0 {3:F6} 510.40744893373503 135.99137609914587 {4:F8}\" printable=\"1\"/>",
+                            0.99526140220630832 * mainXyScale, 0.09723549392239929 * mainXyScale, -0.09723549392239929 * mainXyScale, dynZScale, isimPosZ));
+                }
+                sw.WriteLine(" </build>");
+                sw.WriteLine("</model>");
+            }
+
+            // Update Metadata/model_settings.config
+            StringBuilder fmapSb = new StringBuilder();
+            for (int fi = 1; fi <= palette.Colors.Count; fi++) { if (fi > 1) fmapSb.Append(" "); fmapSb.Append(fi); }
+            string fmapStr = fmapSb.ToString();
+
+            string modelSettingsPath = Path.Combine(tempDir, "Metadata", "model_settings.config");
+            using (StreamWriter sw = new StreamWriter(modelSettingsPath, false, Encoding.UTF8))
+            {
+                sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+                sw.WriteLine("<config>");
+
+                // Object 6: Tabla 1 - Düz Renk
+                sw.WriteLine("  <object id=\"6\">");
+                sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}_DuzRenk\"/>", isMarkaTipi ? "MarkaTipi" : "PigeonRing"));
+                sw.WriteLine("    <part id=\"1\" subtype=\"normal_part\">");
+                sw.WriteLine("      <metadata key=\"name\" value=\"ring_whole\"/>");
+                sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", palette.FlatBgExt));
+                sw.WriteLine("    </part>");
+                sw.WriteLine("    <part id=\"4\" subtype=\"normal_part\">");
+                sw.WriteLine("      <metadata key=\"name\" value=\"text_top\"/>");
+                sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", palette.FlatTextExt));
+                sw.WriteLine("    </part>");
+                if (textBot != null)
+                {
+                    sw.WriteLine("    <part id=\"5\" subtype=\"normal_part\">");
+                    sw.WriteLine("      <metadata key=\"name\" value=\"text_bot\"/>");
+                    sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", palette.FlatTextExt));
+                    sw.WriteLine("    </part>");
+                }
+                sw.WriteLine("  </object>");
+
+                // Object 7: Tabla 2 - Çift Renk Gövde (Alt şerit DualBotExt + Üst şerit DualTopExt; Üst yazı Alt Şerit, Alt yazı Üst Şerit renginde)
+                if (isDualPlate)
+                {
+                    sw.WriteLine("  <object id=\"7\">");
+                    sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}_CiftRenk\"/>", isMarkaTipi ? "MarkaTipi" : "PigeonRing"));
+                    sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", plate2RingId));
+                    sw.WriteLine(string.Format("      <metadata key=\"name\" value=\"{0}\"/>", twoColorPaint != null ? "ring_cift_renk" : "ring_whole"));
+                    sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", palette.DualBotExt));
+                    sw.WriteLine("    </part>");
+                    sw.WriteLine("    <part id=\"4\" subtype=\"normal_part\">");
+                    sw.WriteLine("      <metadata key=\"name\" value=\"text_top\"/>");
+                    sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", hasExplicitDualText ? palette.DualTextExt : palette.DualBotExt));
+                    sw.WriteLine("    </part>");
+                    if (textBot != null)
+                    {
+                        sw.WriteLine("    <part id=\"5\" subtype=\"normal_part\">");
+                        sw.WriteLine("      <metadata key=\"name\" value=\"text_bot\"/>");
+                        sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", hasExplicitDualText ? palette.DualTextExt : palette.DualTopExt));
+                        sw.WriteLine("    </part>");
+                    }
+                    sw.WriteLine("  </object>");
+                }
+
+                sw.WriteLine("  <plate>");
+                sw.WriteLine("    <metadata key=\"plater_id\" value=\"1\"/>");
+                sw.WriteLine("    <metadata key=\"plater_name\" value=\"1-Duz Renk\"/>");
+                sw.WriteLine("    <metadata key=\"locked\" value=\"false\"/>");
+                sw.WriteLine(string.Format("    <metadata key=\"filament_maps\" value=\"{0}\"/>", fmapStr));
+                sw.WriteLine("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>");
+                sw.WriteLine("    <metadata key=\"top_file\" value=\"Metadata/top_1.png\"/>");
+                sw.WriteLine("    <metadata key=\"pick_file\" value=\"Metadata/pick_1.png\"/>");
+                sw.WriteLine("    <model_instance>");
+                sw.WriteLine("      <metadata key=\"object_id\" value=\"6\"/>");
+                sw.WriteLine("      <metadata key=\"instance_id\" value=\"0\"/>");
+                sw.WriteLine("      <metadata key=\"identify_id\" value=\"444\"/>");
+                sw.WriteLine("    </model_instance>");
+                sw.WriteLine("  </plate>");
+
+                if (isDualPlate)
+                {
+                    sw.WriteLine("  <plate>");
+                    sw.WriteLine("    <metadata key=\"plater_id\" value=\"2\"/>");
+                    sw.WriteLine("    <metadata key=\"plater_name\" value=\"2-Cift Renk\"/>");
+                    sw.WriteLine("    <metadata key=\"locked\" value=\"false\"/>");
+                    sw.WriteLine(string.Format("    <metadata key=\"filament_maps\" value=\"{0}\"/>", fmapStr));
+                    sw.WriteLine("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>");
+                    sw.WriteLine("    <metadata key=\"top_file\" value=\"Metadata/top_1.png\"/>");
+                    sw.WriteLine("    <metadata key=\"pick_file\" value=\"Metadata/pick_1.png\"/>");
+                    sw.WriteLine("    <model_instance>");
+                    sw.WriteLine("      <metadata key=\"object_id\" value=\"7\"/>");
+                    sw.WriteLine("      <metadata key=\"instance_id\" value=\"0\"/>");
+                    sw.WriteLine("      <metadata key=\"identify_id\" value=\"445\"/>");
+                    sw.WriteLine("    </model_instance>");
+                    sw.WriteLine("  </plate>");
+                }
+
+                sw.WriteLine("  <assemble>");
+                if (isMarkaTipi)
+                {
+                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "   <assemble_item object_id=\"6\" instance_id=\"0\" transform=\"1.01230882 0.733301334 0 -0.733301334 1.01230882 0 0 0 {0:F6} 135.5 136.000001 {1:F6}\" offset=\"0 0 0\" />", dynZScale, isimPosZ));
+                    if (isDualPlate)
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "   <assemble_item object_id=\"7\" instance_id=\"0\" transform=\"1.01230882 0.733301334 0 -0.733301334 1.01230882 0 0 0 {0:F6} 485.5 136.000001 {1:F6}\" offset=\"0 0 0\" />", dynZScale, isimPosZ));
+                }
+                else
+                {
+                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "   <assemble_item object_id=\"6\" instance_id=\"0\" transform=\"0.99526140220630832 0.09723549392239929 0 -0.09723549392239929 0.99526140220630832 0 0 0 {0:F6} 160.40744893373503 135.99137609914587 {1:F8}\" offset=\"0 4.7683715799999999e-07 0\" />", dynZScale, isimPosZ));
+                    if (isDualPlate)
+                        sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "   <assemble_item object_id=\"7\" instance_id=\"0\" transform=\"0.99526140220630832 0.09723549392239929 0 -0.09723549392239929 0.99526140220630832 0 0 0 {0:F6} 510.40744893373503 135.99137609914587 {1:F8}\" offset=\"0 4.7683715799999999e-07 0\" />", dynZScale, isimPosZ));
+                }
+                sw.WriteLine("  </assemble>");
+                sw.WriteLine("</config>");
+            }
+
+            // Apply optimal process/project/filament/machine settings inside 3MF
+            ApplyProjectSlicingSettings(tempDir, output3mf, matType, speedProfile, layerHeight, palette, fullLog, noBrim);
+
+            // Save embedded JSON metadata in Metadata/pigeon_ring_config.json
+            string configJsonPath = Path.Combine(tempDir, "Metadata", "pigeon_ring_config.json");
+            File.WriteAllText(configJsonPath, currentConfig.ToJson(), Encoding.UTF8);
+
+            // Clean relations and ensure root _rels/.rels
+            string rootRelsPath = Path.Combine(tempDir, "_rels", ".rels");
+            Directory.CreateDirectory(Path.GetDirectoryName(rootRelsPath));
+            using (StreamWriter sw = new StreamWriter(rootRelsPath, false, Encoding.UTF8))
+            {
+                sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
+                sw.WriteLine("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+                sw.WriteLine(" <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel-1\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>");
+                sw.WriteLine("</Relationships>");
+            }
+
+            // 3MF içine özel fontları göm
+            try
+            {
+                string metaFontsDir = Path.Combine(tempDir, "Metadata", "Fonts");
+                string topFontFile = FontManager.GetFontFilePath(fontTop);
+                if (!string.IsNullOrEmpty(topFontFile) && File.Exists(topFontFile))
+                {
+                    Directory.CreateDirectory(metaFontsDir);
+                    string dest = Path.Combine(metaFontsDir, Path.GetFileName(topFontFile));
+                    File.Copy(topFontFile, dest, true);
+                    fullLog(string.Format("  -> Özel font 3MF içine gömüldü: {0}", Path.GetFileName(topFontFile)));
+                }
+                string botFontFile = FontManager.GetFontFilePath(fontBot);
+                if (!string.IsNullOrEmpty(botFontFile) && File.Exists(botFontFile))
+                {
+                    Directory.CreateDirectory(metaFontsDir);
+                    string dest = Path.Combine(metaFontsDir, Path.GetFileName(botFontFile));
+                    if (!File.Exists(dest))
+                    {
+                        File.Copy(botFontFile, dest, true);
+                        fullLog(string.Format("  -> Özel font 3MF içine gömüldü: {0}", Path.GetFileName(botFontFile)));
+                    }
+                }
+            }
+            catch { }
+
+            // Pack into final 3MF archive
+            CleanResidualMetadata(tempDir);
+
+            if (File.Exists(output3mf)) File.Delete(output3mf);
+            CreateZipArchive(tempDir, output3mf);
+
+            // Save companion _bilgi.txt next to the .3mf file
+            try
+            {
+                string infoPath = Path.Combine(Path.GetDirectoryName(output3mf), Path.GetFileNameWithoutExtension(output3mf) + "_bilgi.txt");
+                File.WriteAllText(infoPath, currentConfig.ToReportText(Path.GetFileName(output3mf)), Encoding.UTF8);
+                fullLog(string.Format("Ayar ve Bilgi Raporu Kaydedildi: {0}", Path.GetFileName(infoPath)));
+            }
+            catch (Exception exInfo)
+            {
+                fullLog("Bilgi raporu kaydedilemedi: " + exInfo.Message);
+            }
+
+            // Cleanup temp dir
+            try { Directory.Delete(tempDir, true); } catch { }
+
+            fullLog(string.Format("BAŞARILI: '{0}' çift tablalı projesi kusursuz şekilde üretildi!\n", output3mf));
+            return true;
+        }
+        catch (Exception ex)
+        {
+            fullLog(string.Format("KRİTİK HATA: {0}\n{1}", ex.Message, ex.StackTrace));
+            return false;
         }
     }
 
-    public class BatchTextSettings
+    public static bool ExecuteGeneration(string topText, string botText, string backup3mf, string output3mf, 
+                                         double embossMm, double embedMm, 
+                                         string fontTop, string fontBot, 
+                                         double textHeightMm, double charGapMm, double widthScale,
+                                         Action<string> log, string material = "PLA",
+                                         string color1Hex = "#FFFF00", string color2Hex = "#FF0000")
     {
-        public string FontTop = "Trebuchet MS", FontBot = "Trebuchet MS", FontSeq = "Trebuchet MS";
-        public double HTop = 3.4, HBot = 3.4, HSeq = 7.0;
-        public double GTop, GBot, GSeq;
-        public double WTop, WBot, WSeq;
-        public double STop = 100, SBot = 100, SSeq = 100;
-        public double Emboss = 0.6, Embed = 0.3;
-        public bool TurkishFix = true, AutoSpread;
+        return ExecuteGeneration(topText, botText, backup3mf, output3mf, embossMm, embedMm, fontTop, fontBot, textHeightMm, textHeightMm, charGapMm, charGapMm, widthScale, widthScale, log, material, color1Hex, color2Hex);
+    }
+
+    public static bool ExecuteGeneration(string topText, string botText, string backup3mf, string output3mf, 
+                                         double embossMm, double embedMm, 
+                                         string fontName, double textHeightMm, double charGapMm, double widthScale,
+                                         Action<string> log, string material = "PLA",
+                                         string color1Hex = "#FFFF00", string color2Hex = "#FF0000")
+    {
+        return ExecuteGeneration(topText, botText, backup3mf, output3mf, embossMm, embedMm, fontName, fontName, textHeightMm, textHeightMm, charGapMm, charGapMm, widthScale, widthScale, log, material, color1Hex, color2Hex);
+    }
+
+    public class BasketItem
+    {
+        public GeneratorMode Mode = GeneratorMode.IsimliKlips;
+        public bool IsTwoColorBody = false;
+        public double ModelHeightMm = 9.00;
+        public string TopText = "";
+        public string BotText = "";
+        public string FontTop = "Poppins";
+        public string FontBot = "Poppins";
+        public double TextHeightTop = 3.50;
+        public double TextHeightBot = 3.55;
+        public double CharGapTop = 0.00;
+        public double CharGapBot = 0.00;
+        public double BoldnessTop = 0.00;
+        public double BoldnessBot = 0.00;
+        public double StretchTop = 100.0;
+        public double StretchBot = 100.0;
+        public bool UseTurkishFix = false;
+        public bool AutoSpread = false;
+
+        public int SeqStart = 1;
+        public int SeqEnd = 10;
+        public bool SeqIncludeGender = false;
+        public List<string> SeqCustomLabels;
+        public string SeqFont = "Trebuchet MS";
+        public double SeqHeight = 7.00;
+        public double SeqGap = 0.00;
+        public double SeqBoldness = 0.00;
+        public double SeqStretch = 100.0;
+
+        public double EmbossMm = 0.20;
+        public double EmbedMm = 0.60;
+        public double ChamferDeg = 0.0;
+        public string Material = "PLA";
+        public string SpeedProfile = "fast";
+        public bool NoBrim = false;
+        public double LayerHeight = 0.12;
+
+        public string Color1Hex = "#DC2626";
+        public string Color2Hex = "#FFFFFF";
+        public string Color3Hex = "#FFFFFF";
+        public string ColorLabel = "Kırmızı / Beyaz";
+        public int Quantity = 1;
+
+        public string SummaryLine()
+        {
+            string hTag = (Math.Abs(ModelHeightMm - 9.0) > 0.05) ? string.Format(CultureInfo.InvariantCulture, " {0:0.##}mm", ModelHeightMm) : "";
+            string tip = (IsTwoColorBody ? "Çift Renk" : "Düz") + hTag;
+            if (Mode == GeneratorMode.SiraliKlips)
+            {
+                if (SeqCustomLabels != null && SeqCustomLabels.Count > 0)
+                {
+                    string joined = string.Join(",", SeqCustomLabels);
+                    if (joined.Length > 18) joined = joined.Substring(0, 15) + "...";
+                    return string.Format("[Sıralı {0}] {1} | {2} | {3} set", tip, joined, ColorLabel, Quantity);
+                }
+                if (SeqStart > SeqEnd && !string.IsNullOrEmpty(TopText))
+                    return string.Format("[Sıralı {0}] {1} | {2} | {3} ad.", tip, TopText, ColorLabel, Quantity);
+                string rng = string.Format("{0:D2}-{1:D2}{2}", SeqStart, SeqEnd, SeqIncludeGender ? "+D/E" : "");
+                return string.Format("[Sıralı {0}] {1} | {2} | {3} set", tip, rng, ColorLabel, Quantity);
+            }
+            string modTag = (Mode == GeneratorMode.MarkaTipi) ? "Marka" : "İsimli";
+            return string.Format("[{0} {1}] {2} | {3} | {4} ad.", modTag, tip, TopText, ColorLabel, Quantity);
+        }
     }
 
     /// <summary>Önizleme için üçgen listesi: P (üçgen başına 9 float, mm), C (üçgen başına ARGB).</summary>
@@ -4054,101 +5093,6 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         public int Count { get { return C == null ? 0 : C.Length; } }
     }
 
-    private static readonly object previewLock = new object();
-    private static string previewTplPath;
-    private static SolidMesh previewWhole, previewTwo;
-    private static List<string> previewPaint;
-    private static RingSurfaceSampler previewSampler;
-    private static double previewSplitZ, previewOrigH, previewDynZ;
-
-    public static string ReadRingXmlFromTemplate(string backup3mf)
-    {
-        string ringXml = "";
-        using (ZipArchive zip = ZipFile.OpenRead(backup3mf))
-        {
-            foreach (var e in zip.Entries)
-            {
-                if (e.FullName.EndsWith(".model", StringComparison.OrdinalIgnoreCase) && !e.FullName.Contains("3dmodel.model"))
-                {
-                    using (StreamReader sr = new StreamReader(e.Open(), Encoding.UTF8)) ringXml = sr.ReadToEnd();
-                    break;
-                }
-            }
-            if (string.IsNullOrEmpty(ringXml))
-            {
-                var mEntry = zip.GetEntry("3D/3dmodel.model");
-                if (mEntry != null)
-                    using (StreamReader sr = new StreamReader(mEntry.Open(), Encoding.UTF8)) ringXml = sr.ReadToEnd();
-            }
-        }
-        return ringXml;
-    }
-
-    /// <summary>Tek bir toplu klipsin (gövde + yazılar) renkli önizleme modeli; üretimdeki geometrinin aynısı.</summary>
-    public static PreviewMesh BuildClipPreview(string backup3mf, string[] entry, Color dark, Color light, BatchTextSettings t)
-    {
-        lock (previewLock)
-        {
-            if (previewTplPath != backup3mf || previewWhole == null)
-            {
-                string xml = ReadRingXmlFromTemplate(backup3mf);
-                if (string.IsNullOrEmpty(xml)) throw new InvalidOperationException("Şablon okunamadı: " + backup3mf);
-                previewWhole = ParseMeshFromModelXml(xml);
-                previewTwo = BuildTwoColorBody(previewWhole, out previewPaint);
-                double mn = double.MaxValue, mx = double.MinValue;
-                foreach (var v in previewWhole.Vertices) { if (v.z < mn) mn = v.z; if (v.z > mx) mx = v.z; }
-                previewOrigH = (mx > mn) ? (mx - mn) : 7.168;
-                previewSplitZ = (mn + mx) * 0.5;
-                previewDynZ = 9.000 / previewOrigH;
-                previewSampler = new RingSurfaceSampler(previewWhole, 0.0, -0.2754);
-                previewTplPath = backup3mf;
-            }
-
-            List<SolidMesh> meshes = new List<SolidMesh>();
-            List<Func<int, int>> colorOf = new List<Func<int, int>>();
-            int dk = dark.ToArgb(), lt = light.ToArgb();
-            if (IsSeqEntry(entry))
-            {
-                meshes.Add(previewWhole); colorOf.Add(i => dk);
-                SolidMesh ts = GenerateDistributedCylindricalText(entry[0], t.FontSeq, Math.Min(9.0, t.HSeq), previewSplitZ, 236.0, t.Embed, t.Emboss, previewDynZ, t.GSeq, 0, t.WSeq, 258.0, t.SSeq / 100.0, false, 0.0, 0.0, true, previewSampler, -1.0, t.AutoSpread);
-                meshes.Add(ts); colorOf.Add(i => lt);
-            }
-            else
-            {
-                List<string> paint = previewPaint;
-                meshes.Add(previewTwo); colorOf.Add(i => (paint != null && i < paint.Count && !string.IsNullOrEmpty(paint[i])) ? lt : dk);
-                double q = previewOrigH * 0.25;
-                SolidMesh tt = GenerateDistributedCylindricalText(entry[0], t.FontTop, t.HTop, previewSplitZ + q, 236.0, t.Embed, t.Emboss, previewDynZ, t.GTop, 0, t.WTop, 258.0, t.STop / 100.0, false, 0.0, 0.0, t.TurkishFix, previewSampler, -1.0, t.AutoSpread);
-                SolidMesh tb = GenerateDistributedCylindricalText(entry[1], t.FontBot, t.HBot, previewSplitZ - q, 236.0, t.Embed, t.Emboss, previewDynZ, t.GBot, 0, t.WBot, 258.0, t.SBot / 100.0, false, 0.0, 0.0, t.TurkishFix, previewSampler, -1.0, t.AutoSpread);
-                meshes.Add(tt); colorOf.Add(i => dk);
-                meshes.Add(tb); colorOf.Add(i => lt);
-            }
-
-            int total = 0;
-            foreach (var m in meshes) total += m.Triangles.Count;
-            PreviewMesh pm = new PreviewMesh { P = new float[total * 9], C = new int[total] };
-            int k = 0;
-            double zs = previewDynZ;
-            for (int mi = 0; mi < meshes.Count; mi++)
-            {
-                SolidMesh m = meshes[mi];
-                for (int ti = 0; ti < m.Triangles.Count; ti++)
-                {
-                    Tri tr = m.Triangles[ti];
-                    Vec3 a = m.Vertices[tr.v1], b = m.Vertices[tr.v2], c = m.Vertices[tr.v3];
-                    int o = k * 9;
-                    pm.P[o] = (float)a.x; pm.P[o + 1] = (float)a.y; pm.P[o + 2] = (float)(a.z * zs);
-                    pm.P[o + 3] = (float)b.x; pm.P[o + 4] = (float)b.y; pm.P[o + 5] = (float)(b.z * zs);
-                    pm.P[o + 6] = (float)c.x; pm.P[o + 7] = (float)c.y; pm.P[o + 8] = (float)(c.z * zs);
-                    pm.C[k] = colorOf[mi](ti);
-                    k++;
-                }
-            }
-            return pm;
-        }
-    }
-
-    /// <summary>Üretilmiş bir 3MF projesinin önizleme verisi: her nesne kendi tablasının koordinatında, renkleriyle.</summary>
     public class ProjectPreview
     {
         public List<string> Names = new List<string>();
@@ -4181,6 +5125,8 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         if (string.IsNullOrEmpty(code)) return 0;
         if (code == "4") return 1;
         if (code == "8") return 2;
+        if (code == "0C" || code == "C") return 3;
+        if (code == "10") return 4;
         if (code.Length == 2 && code[1] == 'C')
         {
             int v;
@@ -4374,229 +5320,331 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         return pm;
     }
 
-    public static bool IsSeqEntry(string[] e)
-    {
-        return e.Length < 2 || e[1] == null;
-    }
-
     public static string PaintCodeForExtruder(int ext)
     {
         if (ext == 1) return "4";
         if (ext == 2) return "8";
-        return string.Format("{0:X}C", ext - 3);
+        if (ext == 3) return "0C";
+        if (ext == 4) return "1C";
+        return "8";
     }
 
-    /// <summary>
-    /// Toplu üretim: birden çok isim (üst/alt yazı) x koyu-açık renk çiftleri x adet, hepsi tek 3MF'te.
-    /// combos[i] = { koyu extruder (1-4), açık extruder (1-4), isim başına adet }.
-    /// Koyu renk: alt gövde + üst yazı; açık renk: üst gövde + alt yazı (İsimli klipsin çift renk tablasıyla aynı düzen).
-    /// </summary>
-    public static bool ExecuteBatchGeneration(string backup3mf, string output3mf,
-                                              List<string[]> names, List<int[]> combos, string[] filamentHex,
-                                              double embossMm, double embedMm,
-                                              string fontTop, string fontBot,
-                                              double textHeightTopMm, double textHeightBotMm,
-                                              double charGapTopMm, double charGapBotMm,
-                                              double widthScaleTop, double widthScaleBot,
-                                              double stretchTop, double stretchBot,
-                                              bool useTurkishFix, Action<string> log,
-                                              string material = "PLA", string speedProfile = "fast",
-                                              bool autoSpread = false, int perPlate = 40,
-                                              string fontSeq = null, double textHeightSeqMm = 7.0,
-                                              double charGapSeqMm = 0.0, double widthScaleSeq = 0.3,
-                                              double stretchSeq = 100.0)
+    public static bool ExecuteBasketGeneration(List<BasketItem> items, string backup3mf, string output3mf, Action<string> log)
     {
-        output3mf = output3mf.Trim('"', '\'').TrimEnd('\\', '/');
-        string logPath = Path.Combine(GetAppDataDir(), "generator.log");
-        Action<string> fullLog = s =>
-        {
-            try { File.AppendAllText(logPath, s + "\r\n", Encoding.UTF8); } catch { }
-            if (log != null) log(s);
-            try { Console.WriteLine(s); } catch { }
-        };
-
+        Action<string> fullLog = s => { if (log != null) log(s); };
         try
         {
-            if (string.IsNullOrEmpty(fontTop)) fontTop = "Trebuchet MS";
-            if (string.IsNullOrEmpty(fontBot)) fontBot = fontTop;
-            if (string.IsNullOrEmpty(fontSeq)) fontSeq = fontTop;
-            if (textHeightSeqMm > 9.00) textHeightSeqMm = 9.00;
-            double layerHeight = 0.12;
-            bool isPla = string.Equals(material, "PLA", StringComparison.OrdinalIgnoreCase);
-            string matType = isPla ? "PLA" : "PETG";
-            bool isFastSpeed = string.Equals(speedProfile, "fast", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(speedProfile);
+            if (items == null || items.Count == 0) { fullLog("HATA: Sepet boş."); return false; }
+            if (!File.Exists(backup3mf)) { fullLog("HATA: Şablon bulunamadı: " + backup3mf); return false; }
 
-            if (names == null || names.Count == 0) { fullLog("HATA: İsim listesi boş."); return false; }
-            if (perPlate < 1) perPlate = 40;
-            string[] fc = new string[4];
-            for (int fi = 0; fi < 4; fi++)
-                fc[fi] = (filamentHex != null && fi < filamentHex.Length && !string.IsNullOrEmpty(filamentHex[fi])) ? filamentHex[fi] : "#FFFFFF";
-
-            // Her isim x her renk çifti x adet kadar klips
-            List<int[]> instances = BuildBatchInstances(names.Count, combos);   // { isimIdx, çiftIdx }, renk çiftine göre gruplu
-            int count = instances.Count;
-            if (count == 0) { fullLog("HATA: Hiçbir renk çifti için adet girilmedi."); return false; }
-            int plateCount = (count + perPlate - 1) / perPlate;
-
-            fullLog("=== GÜVERCİN TOPLU KLİPS ÜRETİCİ BAŞLATILDI ===");
-            fullLog(string.Format("Tarih/Saat: {0}", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
-            fullLog(string.Format("Seçilen Malzeme (Filament): {0}", matType));
-            fullLog(string.Format("Filamentler: 1={0} | 2={1} | 3={2} | 4={3}", fc[0], fc[1], fc[2], fc[3]));
-            for (int n = 0; n < names.Count; n++)
-                fullLog(IsSeqEntry(names[n])
-                    ? string.Format("Numara {0}: '{1}' (tek yazı: gövde koyu, numara açık renk)", n + 1, names[n][0])
-                    : string.Format("İsim {0}: '{1}' / '{2}'", n + 1, names[n][0], names[n][1]));
-            for (int c = 0; c < combos.Count; c++)
-                fullLog(string.Format("Renk çifti {0}: koyu F{1} ({2}) alt gövde + üst yazı, açık F{3} ({4}) üst gövde + alt yazı, isim başına {5} adet",
-                    c + 1, combos[c][0], fc[combos[c][0] - 1], combos[c][1], fc[combos[c][1] - 1], combos[c][2]));
-            fullLog(string.Format("Toplam {0} klips, {1} tabla (tabla başına en fazla {2})", count, plateCount, perPlate));
-            fullLog(string.Format("Kabartma (Emboss): {0:F2} mm | İç Gömülme (Embed): {1:F2} mm", embossMm, embedMm));
-
-            if (!File.Exists(backup3mf))
+            List<string> palette = new List<string>();
+            Func<string, int> getSlot = hex =>
             {
-                fullLog("HATA: Şablon dosyası bulunamadı: " + backup3mf);
+                string norm = string.IsNullOrEmpty(hex) ? "#FFFFFF" : hex.Trim().ToUpperInvariant();
+                int idx = palette.IndexOf(norm);
+                if (idx < 0) { palette.Add(norm); idx = palette.Count - 1; }
+                return idx + 1;
+            };
+            foreach (var it in items)
+            {
+                getSlot(it.Color1Hex);
+                getSlot(it.Color2Hex);
+                if ((it.IsTwoColorBody || it.Mode == GeneratorMode.SiraliKlips) &&
+                    !string.IsNullOrEmpty(it.Color3Hex) &&
+                    !string.Equals(it.Color3Hex, "CROSS", StringComparison.OrdinalIgnoreCase))
+                    getSlot(it.Color3Hex);
+            }
+            if (palette.Count > 4)
+            {
+                fullLog(string.Format("HATA: Sepette {0} farklı renk var ({1}). Snapmaker U1 en fazla 4 renk destekler.",
+                    palette.Count, string.Join(", ", palette.ToArray())));
                 return false;
             }
+            if (palette.Count < 2) palette.Add("#FFFFFF");
+            int nColors = palette.Count;
 
-            // 1. Orijinal halka modelini oku
-            fullLog("[1/5] Şablon dosyasından halka geometrisi okunuyor...");
-            string ringXml = "";
-            using (ZipArchive zip = ZipFile.OpenRead(backup3mf))
-            {
-                foreach (var e in zip.Entries)
-                {
-                    if (e.FullName.EndsWith(".model", StringComparison.OrdinalIgnoreCase) && !e.FullName.Contains("3dmodel.model"))
-                    {
-                        using (StreamReader sr = new StreamReader(e.Open(), Encoding.UTF8))
-                        {
-                            ringXml = sr.ReadToEnd();
-                        }
-                        break;
-                    }
-                }
-                if (string.IsNullOrEmpty(ringXml))
-                {
-                    var mEntry = zip.GetEntry("3D/3dmodel.model");
-                    if (mEntry != null)
-                    {
-                        using (StreamReader sr = new StreamReader(mEntry.Open(), Encoding.UTF8))
-                        {
-                            ringXml = sr.ReadToEnd();
-                        }
-                    }
-                }
-            }
-            if (string.IsNullOrEmpty(ringXml))
-            {
-                fullLog("HATA: Şablon zip içinde halka model XML verisi bulunamadı.");
-                return false;
-            }
+            BasketItem first = items[0];
+            bool isPlaPlus = IsPlaPlusMaterial(first.Material);
+            bool isPetgFast = string.Equals(first.Material, "PETG HIZLI", StringComparison.OrdinalIgnoreCase);
+            bool isPla = isPlaPlus || string.Equals(first.Material, "PLA", StringComparison.OrdinalIgnoreCase);
+            bool effNoBrim = first.NoBrim || !isPla;
+            string matType = isPlaPlus ? "PLA (3 Duvar)" : (isPla ? "PLA" : (isPetgFast ? "PETG HIZLI" : "PETG"));
+            string slicerFilType = isPla ? "PLA" : "PETG";
+            bool isFastSpeed = !string.Equals(first.SpeedProfile, "slow", StringComparison.OrdinalIgnoreCase);
 
-            // 2. Ham tek parça gövdeyi oku, dinamik Z ölçeğini hesapla ve Use-Surface örnekleyici kur
+            fullLog(string.Format("=== SEPETTEN TEK 3MF ÜRETİMİ BAŞLATILDI ({0} kalem, {1} renk) ===", items.Count, nColors));
+
+            string clipBak = backup3mf;
+            if (string.IsNullOrEmpty(clipBak) || !File.Exists(clipBak) || Path.GetFileName(clipBak).IndexOf("MARKA_TIPI", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string defClip = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
+                if (File.Exists(defClip)) clipBak = defClip;
+            }
+            string ringXml = null;
+            using (ZipArchive zip = ZipFile.OpenRead(clipBak))
+            {
+                var ringEntry = zip.GetEntry("3D/Objects/BOS_KLIPS_9MM_1.model") ?? zip.GetEntry("3D/Objects/PETG_1.model");
+                if (ringEntry == null)
+                {
+                    foreach (var e in zip.Entries)
+                        if (e.FullName.StartsWith("3D/Objects/", StringComparison.OrdinalIgnoreCase) && e.FullName.EndsWith(".model", StringComparison.OrdinalIgnoreCase)) { ringEntry = e; break; }
+                }
+                if (ringEntry != null)
+                    using (var sr = new StreamReader(ringEntry.Open(), Encoding.UTF8)) ringXml = sr.ReadToEnd();
+            }
+            if (string.IsNullOrEmpty(ringXml)) { fullLog("HATA: Şablon halka verisi okunamadı."); return false; }
+
             SolidMesh wholeRing = ParseMeshFromModelXml(ringXml);
-            List<string> twoColorPaint;
-            SolidMesh twoColorRing = BuildTwoColorBody(wholeRing, out twoColorPaint);
-            fullLog(string.Format("Çift renk gövde: alt yarı R1, üst yarı R2 (sınır tam orta yükseklikte, {0} -> {1} üçgen, gövde tek parça).",
-                wholeRing.Triangles.Count, twoColorRing.Triangles.Count));
+            {
+                int movedLock = RelaxClipLockGeometry(wholeRing, 1.0);
+                if (movedLock > 0)
+                    fullLog(string.Format("  -> Kilit geçme toleransı rahatlatıldı ({0} köşe, ~0.40 mm boşluk).", movedLock));
+            }
             double origMinZ = double.MaxValue, origMaxZ = double.MinValue;
             foreach (var v in wholeRing.Vertices) { if (v.z < origMinZ) origMinZ = v.z; if (v.z > origMaxZ) origMaxZ = v.z; }
-            double origH = (origMaxZ > origMinZ) ? (origMaxZ - origMinZ) : 7.168;
+            double origH = (origMaxZ > origMinZ) ? (origMaxZ - origMinZ) : 9.000;
             double splitZ = (origMinZ + origMaxZ) * 0.5;
-            double dynZScale = 9.000 / origH;
-            double compTz = -0.616014361;
-            double seqPosZ = -(origMinZ + compTz) * dynZScale;
-
-            RingSurfaceSampler surfaceSampler = new RingSurfaceSampler(wholeRing, 0.0, -0.2754);
-
-            fullLog("[2/5] Tek parça 9 mm gövde korunuyor (bölme yok)...");
-            fullLog(string.Format("  -> Tek Parça Gövde: {0} köşe, {1} üçgen | Z=[{2:F3}, {3:F3}] (dynZScale={4:F6})", wholeRing.Vertices.Count, wholeRing.Triangles.Count, origMinZ, origMaxZ, dynZScale));
-
-            // 3. Her isim için üst/alt yazı (İsimli klips yerleşimi: 236° merkez, 258° güvenli yay)
             double zHalfLocal = origH * 0.5;
             double centerZTopLocal = splitZ + zHalfLocal * 0.5;
             double centerZBotLocal = splitZ - zHalfLocal * 0.5;
-            fullLog(string.Format("[3/5] {0} isim için Use-Surface silindirik yazılar üretiliyor...", names.Count));
-            List<SolidMesh> topMeshes = new List<SolidMesh>();
-            List<SolidMesh> botMeshes = new List<SolidMesh>();
-            for (int n = 0; n < names.Count; n++)
+            double compTz = -0.616014361;
+            RingSurfaceSampler surfaceSampler = new RingSurfaceSampler(wholeRing, 0.0, -0.2754);
+
+            bool hasAnyMarka = false;
+            foreach (var bi in items) if (bi.Mode == GeneratorMode.MarkaTipi) { hasAnyMarka = true; break; }
+            SolidMesh wholeRingMarka = null;
+            RingSurfaceSampler surfaceSamplerMarka = null;
+            double origMinZMarka = -4.0, origHMarka = 8.0, splitZMarka = 0.0, centerZTopMarka = 2.0, centerZBotMarka = -2.0;
+            if (hasAnyMarka)
             {
-                if (IsSeqEntry(names[n]))
+                string markaBak = GetDefaultBakPath("MARKA_TIPI.3mf.bak");
+                if (File.Exists(markaBak))
                 {
-                    // Sıralı klips yerleşimi: tek yazı, tam orta yükseklikte
-                    LastTextFitNote = null;
-                    SolidMesh ts = GenerateDistributedCylindricalText(names[n][0], fontSeq, textHeightSeqMm, splitZ, 236.0, embedMm, embossMm, dynZScale, charGapSeqMm, 0, widthScaleSeq, 258.0, stretchSeq / 100.0, false, 0.0, 0.0, true, surfaceSampler, -1.0, autoSpread);
-                    if (LastTextFitNote != null) fullLog(LastTextFitNote);
-                    topMeshes.Add(ts);
-                    botMeshes.Add(null);
-                    fullLog(string.Format("  -> [{0}/{1}] Numara '{2}' ({3} üçgen)", n + 1, names.Count, names[n][0], ts.Triangles.Count));
-                    continue;
+                    string mXml = null;
+                    using (ZipArchive mzip = ZipFile.OpenRead(markaBak))
+                    {
+                        var mEntry = mzip.GetEntry("3D/Objects/ring_marka_body.model");
+                        if (mEntry == null)
+                        {
+                            foreach (var e in mzip.Entries)
+                                if (e.FullName.StartsWith("3D/Objects/", StringComparison.OrdinalIgnoreCase) && e.FullName.EndsWith(".model", StringComparison.OrdinalIgnoreCase)) { mEntry = e; break; }
+                        }
+                        if (mEntry != null)
+                            using (var sr = new StreamReader(mEntry.Open(), Encoding.UTF8)) mXml = sr.ReadToEnd();
+                    }
+                    if (!string.IsNullOrEmpty(mXml))
+                    {
+                        wholeRingMarka = ParseMeshFromModelXml(mXml);
+                        double mMin = double.MaxValue, mMax = double.MinValue;
+                        foreach (var v in wholeRingMarka.Vertices) { if (v.z < mMin) mMin = v.z; if (v.z > mMax) mMax = v.z; }
+                        origMinZMarka = mMin;
+                        origHMarka = (mMax > mMin) ? (mMax - mMin) : 8.000;
+                        splitZMarka = (mMin + mMax) * 0.5;
+                        centerZTopMarka = splitZMarka + origHMarka * 0.25;
+                        centerZBotMarka = splitZMarka - origHMarka * 0.25;
+                        surfaceSamplerMarka = new RingSurfaceSampler(wholeRingMarka, 0.0, 0.0);
+                    }
                 }
-                LastTextFitNote = null;
-                SolidMesh tt = GenerateDistributedCylindricalText(names[n][0], fontTop, textHeightTopMm, centerZTopLocal, 236.0, embedMm, embossMm, dynZScale, charGapTopMm, 0, widthScaleTop, 258.0, stretchTop / 100.0, false, 0.0, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpread);
-                if (LastTextFitNote != null) fullLog(LastTextFitNote);
-                LastTextFitNote = null;
-                SolidMesh tb = GenerateDistributedCylindricalText(names[n][1], fontBot, textHeightBotMm, centerZBotLocal, 236.0, embedMm, embossMm, dynZScale, charGapBotMm, 0, widthScaleBot, 258.0, stretchBot / 100.0, false, 0.0, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpread);
-                if (LastTextFitNote != null) fullLog(LastTextFitNote);
-                topMeshes.Add(tt);
-                botMeshes.Add(tb);
-                fullLog(string.Format("  -> [{0}/{1}] '{2}' ({3} üçgen) / '{4}' ({5} üçgen)", n + 1, names.Count, names[n][0], tt.Triangles.Count, names[n][1], tb.Triangles.Count));
+                if (wholeRingMarka == null)
+                {
+                    fullLog("HATA: Marka Tipi silindir şablonu (MARKA_TIPI.3mf.bak) okunamadı.");
+                    return false;
+                }
             }
 
-            // Çift renk gövde: alt yarı parçanın extruder'ı (koyu), üst yarı açık renge boyanır.
-            // Boyama kodu açık renge göre değiştiği için her açık filament için ayrı gövde nesnesi yazılır.
-            List<int> lightExts = new List<int>();
-            bool anySeq = false;
-            foreach (var inst in instances)
+            Dictionary<string, int> ringObjIds = new Dictionary<string, int>();
+            List<SolidMesh> allMeshes = new List<SolidMesh>();
+            List<List<string>> allPaints = new List<List<string>>();
+
+            ringObjIds["K|"] = 1;
+            allMeshes.Add(wholeRing);
+            allPaints.Add(null);
+
+            if (wholeRingMarka != null)
             {
-                if (IsSeqEntry(names[inst[0]])) { anySeq = true; continue; }
-                int le = combos[inst[1]][1];
-                if (!lightExts.Contains(le)) lightExts.Add(le);
+                int mBaseOid = allMeshes.Count + 1;
+                ringObjIds["M|"] = mBaseOid;
+                allMeshes.Add(wholeRingMarka);
+                allPaints.Add(null);
             }
 
-            // Nesne numaraları: 1..L gövdeler, sonra isim başına üst/alt yazı, sonra klips montajları
-            Dictionary<int, int> ringObjForLight = new Dictionary<int, int>();
-            int nextId = 1;
-            foreach (int le in lightExts) ringObjForLight[le] = nextId++;
-            int plainRingObj = anySeq ? nextId++ : 0;   // numara klipsleri: boyasız tek renk gövde
-            int[] topObj = new int[names.Count], botObj = new int[names.Count];
-            for (int n = 0; n < names.Count; n++) { topObj[n] = nextId++; botObj[n] = IsSeqEntry(names[n]) ? 0 : nextId++; }
-            int firstAssId = nextId;
+            Func<string, bool, int> ensureRingObject = (paintCode, isMarkaRing) =>
+            {
+                string key = (isMarkaRing ? "M|" : "K|") + (paintCode ?? "");
+                int existing;
+                if (ringObjIds.TryGetValue(key, out existing)) return existing;
+                SolidMesh srcRing = (isMarkaRing && wholeRingMarka != null) ? wholeRingMarka : wholeRing;
+                List<string> p;
+                SolidMesh m = BuildTwoColorBody(srcRing, out p, paintCode);
+                int oid = allMeshes.Count + 1;
+                ringObjIds[key] = oid;
+                allMeshes.Add(m);
+                allPaints.Add(p);
+                return oid;
+            };
 
-            // 4. Geçici çalışma dizini oluştur
-            fullLog("[4/5] Çok tablalı toplu 3MF proje yapısı inşa ediliyor...");
-            string tempDir = Path.Combine(Path.GetTempPath(), "pigeon_batch_" + Guid.NewGuid().ToString("N"));
+            Dictionary<string, int> textCache = new Dictionary<string, int>();
+            Func<string, string, double, double, double, double, double, double, double, double, double, double, bool, bool, bool, int> ensureText =
+                (txt, fn, hMm, zLoc, cAng, emb, embs, itemDynZScale, maxBandMm, gap, bold, str, isMarka, trFix, aSpread) =>
+                {
+                    string key = string.Format(CultureInfo.InvariantCulture, "{0}|{1}|{2:F2}|{3:F3}|{4:F4}|{5:F2}|{6:F2}|{7:F2}|{8:F2}|{9:F1}|{10}|{11}|{12}",
+                        txt, fn, hMm, zLoc, itemDynZScale, emb, embs, gap, bold, str, isMarka, trFix, aSpread);
+                    int oid;
+                    if (textCache.TryGetValue(key, out oid)) return oid;
+                    double maxSpan = isMarka ? 310.0 : 275.0;
+                    RingSurfaceSampler useSampler = (isMarka && surfaceSamplerMarka != null) ? surfaceSamplerMarka : surfaceSampler;
+                    SolidMesh tm = GenerateDistributedCylindricalText(txt, fn, hMm, zLoc, cAng, emb, embs, itemDynZScale,
+                        gap, 0, bold, maxSpan, str / 100.0, isMarka, isMarka ? 4.50 : 0.0, 0.0, trFix, useSampler, -1.0, aSpread, maxBandMm);
+                    oid = allMeshes.Count + 1;
+                    textCache[key] = oid;
+                    allMeshes.Add(tm);
+                    allPaints.Add(null);
+                    return oid;
+                };
+
+            List<int> expandedInstanceAssIds = new List<int>();
+            List<double> expandedItemHeights = new List<double>();
+            List<bool> expandedItemIsMarka = new List<bool>();
+            List<string> assNames = new List<string>();
+            List<bool> assIsMarka = new List<bool>();
+            List<List<int>> assPartIds = new List<List<int>>();
+            List<List<string>> assPartNames = new List<List<string>>();
+            List<List<int>> assPartExts = new List<List<int>>();
+            List<int> assIds = new List<int>();
+            int nextAssId = 1000;
+
+            foreach (var it in items)
+            {
+                bool isMarkaItem = (it.Mode == GeneratorMode.MarkaTipi);
+                double itemOrigH = isMarkaItem ? origHMarka : origH;
+                double itemH = NormalizeModelHeightMm(it.ModelHeightMm);
+                double itemDynZScale = itemH / itemOrigH;
+                double maxBandMm = ComputeSafeMaxTextMm(itemH);
+                bool effTwoColor = it.IsTwoColorBody && itemH > 5.0;
+
+                int slot1 = getSlot(it.Color1Hex);
+                int slot2 = getSlot(it.Color2Hex);
+                bool isCrossText = string.Equals(it.Color3Hex, "CROSS", StringComparison.OrdinalIgnoreCase);
+                int slot3 = (!string.IsNullOrEmpty(it.Color3Hex) && !isCrossText) ? getSlot(it.Color3Hex) : slot2;
+                int ringOid = effTwoColor ? ensureRingObject(PaintCodeForExtruder(slot2), isMarkaItem) : (isMarkaItem ? ringObjIds["M|"] : 1);
+
+                if (it.Mode == GeneratorMode.SiraliKlips)
+                {
+                    List<string> labels = new List<string>();
+                    if (it.SeqCustomLabels != null && it.SeqCustomLabels.Count > 0)
+                        labels.AddRange(it.SeqCustomLabels);
+                    else if (it.SeqStart > it.SeqEnd && !string.IsNullOrEmpty(it.TopText))
+                        labels.Add(it.TopText);
+                    else
+                    {
+                        for (int n = it.SeqStart; n <= it.SeqEnd; n++) labels.Add(n.ToString("D2"));
+                        if (it.SeqIncludeGender) { labels.Add("DİŞİ"); labels.Add("ERKEK"); }
+                    }
+                    double effSeqH = Math.Min(itemH, it.SeqHeight);
+                    foreach (string lbl in labels)
+                    {
+                        int tOid = ensureText(lbl, it.SeqFont, effSeqH, splitZ, 237.5, it.EmbedMm, it.EmbossMm, itemDynZScale, maxBandMm, it.SeqGap, it.SeqBoldness, it.SeqStretch, false, true, it.AutoSpread);
+                        int aid = nextAssId++;
+                        assIds.Add(aid);
+                        assIsMarka.Add(false);
+                        assNames.Add("Klips_" + MakeSafeFileName(lbl));
+                        assPartIds.Add(new List<int> { ringOid, tOid });
+                        assPartNames.Add(new List<string> { effTwoColor ? "ring_cift_renk" : "ring_whole", "text_" + MakeSafeFileName(lbl) });
+                        assPartExts.Add(new List<int> { slot1, slot3 });
+                        for (int q = 0; q < Math.Max(1, it.Quantity); q++) { expandedInstanceAssIds.Add(aid); expandedItemHeights.Add(itemH); expandedItemIsMarka.Add(false); }
+                    }
+                }
+                else
+                {
+                    double cAng = isMarkaItem ? 234.082 : 237.5;
+                    double zTopLoc = isMarkaItem ? centerZTopMarka : centerZTopLocal;
+                    double zBotLoc = isMarkaItem ? centerZBotMarka : centerZBotLocal;
+                    if (!effTwoColor && isMarkaItem && itemH <= 5.0) zTopLoc = splitZMarka;
+                    int tTopOid = ensureText(it.TopText, it.FontTop, it.TextHeightTop, zTopLoc, cAng, it.EmbedMm, it.EmbossMm, itemDynZScale, maxBandMm, it.CharGapTop, it.BoldnessTop, it.StretchTop, isMarkaItem, it.UseTurkishFix, it.AutoSpread);
+                    int aid = nextAssId++;
+                    assIds.Add(aid);
+                    assIsMarka.Add(isMarkaItem);
+                    assNames.Add((isMarkaItem ? "Marka_" : "Klips_") + MakeSafeFileName(it.TopText) + "_" + (effTwoColor ? "Cift" : "Duz"));
+                    if (!effTwoColor && itemH <= 5.0 && string.IsNullOrEmpty(it.BotText))
+                    {
+                        assPartIds.Add(new List<int> { ringOid, tTopOid });
+                        assPartNames.Add(new List<string> { "ring_whole", "text_top" });
+                        assPartExts.Add(new List<int> { slot1, slot2 });
+                    }
+                    else
+                    {
+                        int tBotOid = ensureText(it.BotText, it.FontBot, it.TextHeightBot, zBotLoc, cAng, it.EmbedMm, it.EmbossMm, itemDynZScale, maxBandMm, it.CharGapBot, it.BoldnessBot, it.StretchBot, isMarkaItem, it.UseTurkishFix, it.AutoSpread);
+                        assPartIds.Add(new List<int> { ringOid, tTopOid, tBotOid });
+                        assPartNames.Add(new List<string> { effTwoColor ? "ring_cift_renk" : "ring_whole", "text_top", "text_bot" });
+                        assPartExts.Add(new List<int> {
+                            slot1,
+                            effTwoColor ? (isCrossText ? slot1 : slot3) : slot2,
+                            effTwoColor ? (isCrossText ? slot2 : slot3) : slot2
+                        });
+                    }
+                    for (int q = 0; q < Math.Max(1, it.Quantity); q++) { expandedInstanceAssIds.Add(aid); expandedItemHeights.Add(itemH); expandedItemIsMarka.Add(isMarkaItem); }
+                }
+            }
+
+            string tempDir = Path.Combine(Path.GetTempPath(), "pigeon_basket_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
-            using (ZipArchive zip = ZipFile.OpenRead(backup3mf))
+            using (ZipArchive zip = ZipFile.OpenRead(clipBak))
             {
                 foreach (var e in zip.Entries)
                 {
-                    if (string.IsNullOrEmpty(e.Name) || e.FullName.EndsWith("/") || e.FullName.EndsWith(@"\"))
-                        continue;
-                    if (e.FullName.StartsWith("3D/Objects/", StringComparison.OrdinalIgnoreCase) ||
-                        e.FullName.StartsWith("3D/_rels/", StringComparison.OrdinalIgnoreCase))
-                        continue;
+                    if (string.IsNullOrEmpty(e.Name) || e.FullName.EndsWith("/") || e.FullName.EndsWith(@"\")) continue;
+                    if (e.FullName.StartsWith("3D/Objects/", StringComparison.OrdinalIgnoreCase) || e.FullName.StartsWith("3D/_rels/", StringComparison.OrdinalIgnoreCase)) continue;
                     string destPath = Path.Combine(tempDir, e.FullName.Replace('/', Path.DirectorySeparatorChar));
                     Directory.CreateDirectory(Path.GetDirectoryName(destPath));
                     e.ExtractToFile(destPath, true);
                 }
             }
 
-            // Yerleşim: tabla başına ızgara; tablalar OrcaSlicer düzeninde (yan yana, sonra alt satır)
-            const double plateStride = 350.0;
-            int plateCols = (int)Math.Ceiling(Math.Sqrt(plateCount));
-            double[] posX, posY;
-            int[] plateOf;
-            ComputeBatchLayout(count, perPlate, out posX, out posY, out plateOf);
-            for (int i = 0; i < count; i++)
-            {
-                int pl = plateOf[i];
-                posX[i] += (pl % plateCols) * plateStride;
-                posY[i] -= (pl / plateCols) * plateStride;
-            }
-            const string itemRot = "0.8209808 0.5709558 0 -0.5709558 0.8209808 0 0 0";
-            string compTr = string.Format(CultureInfo.InvariantCulture, "1 0 0 0 1 0 0 0 1 -0.237974882 -0.0705842972 {0:F9}", compTz);
+            string compTransStrClip = string.Format(CultureInfo.InvariantCulture, "1 0 0 0 1 0 0 0 1 -0.237974882 -0.0705842972 {0:F9}", compTz);
+            string compTransStrMarka = "1 0 0 0 1 0 0 0 1 0 0 0";
+            const int perPlateMax = 144;
+            int totalItems = expandedInstanceAssIds.Count;
+            int totalPlates = Math.Max(1, (totalItems + perPlateMax - 1) / perPlateMax);
 
-            // 5. 3D/3dmodel.model
+            List<string> itemTransforms = new List<string>();
+            List<int> itemPlates = new List<int>();
+            for (int idx = 0; idx < totalItems; idx++)
+            {
+                int plateIdx = idx / perPlateMax;
+                int localIdx = idx % perPlateMax;
+                int colInPlate = localIdx % 12;
+                int rowInPlate = localIdx / 12;
+
+                int plateCol = plateIdx % 5;
+                int plateRow = plateIdx / 5;
+                double plateCenterX = plateCol * 324.0 + 160.407449;
+                double plateCenterY = -plateRow * 324.0 + 135.991376;
+
+                int colsUsed = Math.Min(12, totalItems - plateIdx * perPlateMax);
+                int rowsUsed = (Math.Min(perPlateMax, totalItems - plateIdx * perPlateMax) + 11) / 12;
+                double posX = plateCenterX + (colInPlate - (colsUsed - 1) * 0.5) * 14.4;
+                double posY = plateCenterY + ((rowsUsed - 1) * 0.5 - rowInPlate) * 14.8;
+
+                double itemXyScale = GetClipXyScale(expandedItemHeights[idx]);
+                if (expandedItemIsMarka[idx])
+                {
+                    double itemDynZScale = expandedItemHeights[idx] / origHMarka;
+                    double itemPosZ = -origMinZMarka * itemDynZScale;
+                    itemTransforms.Add(string.Format(CultureInfo.InvariantCulture,
+                        "{0:F8} {1:F9} 0 {2:F9} {0:F8} 0 0 0 {3:F6} {4:F6} {5:F6} {6:F6}",
+                        1.01230882 * itemXyScale, 0.733301334 * itemXyScale, -0.733301334 * itemXyScale, itemDynZScale, posX, posY, itemPosZ));
+                }
+                else
+                {
+                    double itemDynZScale = expandedItemHeights[idx] / origH;
+                    double itemPosZ = -(origMinZ + compTz) * itemDynZScale;
+                    itemTransforms.Add(string.Format(CultureInfo.InvariantCulture,
+                        "{0:F17} {1:F17} 0 {2:F17} {0:F17} 0 0 0 {3:F6} {4:F6} {5:F6} {6:F8}",
+                        0.99526140220630832 * itemXyScale, 0.09723549392239929 * itemXyScale, -0.09723549392239929 * itemXyScale, itemDynZScale, posX, posY, itemPosZ));
+                }
+                itemPlates.Add(plateIdx + 1);
+            }
+
             string model3DPath = Path.Combine(tempDir, "3D", "3dmodel.model");
             using (StreamWriter sw = new StreamWriter(model3DPath, false, Encoding.UTF8))
             {
@@ -4605,1208 +5653,326 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 sw.WriteLine(" <metadata name=\"Application\">Snapmaker_Orca-1.10.1</metadata>");
                 sw.WriteLine(" <metadata name=\"Snapmaker_Orca:3mfVersion\">1</metadata>");
                 sw.WriteLine(" <resources>");
+                for (int i = 0; i < allMeshes.Count; i++)
+                    WriteRingObject(sw, i + 1, allMeshes[i], allPaints[i]);
 
-                foreach (int le in lightExts)
+                for (int i = 0; i < assIds.Count; i++)
                 {
-                    string code = PaintCodeForExtruder(le);
-                    List<string> paint = new List<string>(twoColorPaint.Count);
-                    foreach (string ps in twoColorPaint) paint.Add(string.IsNullOrEmpty(ps) ? "" : code);
-                    WriteRingObject(sw, ringObjForLight[le], twoColorRing, paint);
-                }
-                if (anySeq) WriteRingObject(sw, plainRingObj, wholeRing, null);
-                for (int n = 0; n < names.Count; n++)
-                {
-                    WriteRingObject(sw, topObj[n], topMeshes[n], null);
-                    if (botObj[n] != 0) WriteRingObject(sw, botObj[n], botMeshes[n], null);
-                }
-                for (int i = 0; i < count; i++)
-                {
-                    int n = instances[i][0];
-                    int le = combos[instances[i][1]][1];
-                    bool seq = IsSeqEntry(names[n]);
-                    sw.WriteLine(string.Format("  <object id=\"{0}\" type=\"model\">", firstAssId + i));
+                    string cTrans = assIsMarka[i] ? compTransStrMarka : compTransStrClip;
+                    sw.WriteLine(string.Format("  <object id=\"{0}\" type=\"model\">", assIds[i]));
                     sw.WriteLine("   <components>");
-                    sw.WriteLine(string.Format("    <component objectid=\"{0}\" transform=\"{1}\"/>", seq ? plainRingObj : ringObjForLight[le], compTr));
-                    sw.WriteLine(string.Format("    <component objectid=\"{0}\" transform=\"{1}\"/>", topObj[n], compTr));
-                    if (!seq) sw.WriteLine(string.Format("    <component objectid=\"{0}\" transform=\"{1}\"/>", botObj[n], compTr));
+                    foreach (int pid in assPartIds[i])
+                        sw.WriteLine(string.Format("    <component objectid=\"{0}\" transform=\"{1}\"/>", pid, cTrans));
                     sw.WriteLine("   </components>");
                     sw.WriteLine("  </object>");
                 }
                 sw.WriteLine(" </resources>");
                 sw.WriteLine(" <build>");
-                for (int i = 0; i < count; i++)
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                        "  <item objectid=\"{0}\" transform=\"{1} {2:F6} {3:F6} {4:F6} {5:F6}\" printable=\"1\"/>",
-                        firstAssId + i, itemRot, dynZScale, posX[i], posY[i], seqPosZ));
+                for (int idx = 0; idx < totalItems; idx++)
+                    sw.WriteLine(string.Format("  <item objectid=\"{0}\" transform=\"{1}\" printable=\"1\"/>", expandedInstanceAssIds[idx], itemTransforms[idx]));
                 sw.WriteLine(" </build>");
                 sw.WriteLine("</model>");
             }
 
-            // 6. Metadata/model_settings.config: parça extruder'ları renk çiftine göre
             string modelSettingsPath = Path.Combine(tempDir, "Metadata", "model_settings.config");
             using (StreamWriter sw = new StreamWriter(modelSettingsPath, false, Encoding.UTF8))
             {
                 sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
                 sw.WriteLine("<config>");
-                for (int i = 0; i < count; i++)
+                for (int i = 0; i < assIds.Count; i++)
                 {
-                    int n = instances[i][0];
-                    int[] cb = combos[instances[i][1]];
-                    int dark = cb[0], light = cb[1];
-                    string name = string.Format("Klips_{0}_F{1}-F{2}_{3}", MakeSafeFileName(names[n][0]), dark, light, i + 1);
-                    sw.WriteLine(string.Format("  <object id=\"{0}\">", firstAssId + i));
-                    sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}\"/>", System.Security.SecurityElement.Escape(name)));
-                    if (IsSeqEntry(names[n]))
+                    sw.WriteLine(string.Format("  <object id=\"{0}\">", assIds[i]));
+                    sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}\"/>", assNames[i]));
+                    for (int p = 0; p < assPartIds[i].Count; p++)
                     {
-                        // Numara klipsi: tek renk gövde koyu, numara açık renk
-                        sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", plainRingObj));
-                        sw.WriteLine("      <metadata key=\"name\" value=\"ring_whole\"/>");
-                        sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", dark));
+                        sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", assPartIds[i][p]));
+                        sw.WriteLine(string.Format("      <metadata key=\"name\" value=\"{0}\"/>", assPartNames[i][p]));
+                        sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", assPartExts[i][p]));
                         sw.WriteLine("    </part>");
-                        sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", topObj[n]));
-                        sw.WriteLine("      <metadata key=\"name\" value=\"text_seq\"/>");
-                        sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", light));
-                        sw.WriteLine("    </part>");
-                        sw.WriteLine("  </object>");
-                        continue;
                     }
-                    sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", ringObjForLight[light]));
-                    sw.WriteLine("      <metadata key=\"name\" value=\"ring_cift_renk\"/>");
-                    sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", dark));
-                    sw.WriteLine("    </part>");
-                    sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", topObj[n]));
-                    sw.WriteLine("      <metadata key=\"name\" value=\"text_top\"/>");
-                    sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", dark));
-                    sw.WriteLine("    </part>");
-                    sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", botObj[n]));
-                    sw.WriteLine("      <metadata key=\"name\" value=\"text_bot\"/>");
-                    sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", light));
-                    sw.WriteLine("    </part>");
                     sw.WriteLine("  </object>");
                 }
-                for (int p = 0; p < plateCount; p++)
+                StringBuilder fmap = new StringBuilder();
+                for (int s = 1; s <= nColors; s++) { if (s > 1) fmap.Append(" "); fmap.Append(s); }
+
+                Dictionary<int, int> instCounters = new Dictionary<int, int>();
+                List<int> expandedInstNums = new List<int>();
+                for (int idx = 0; idx < totalItems; idx++)
+                {
+                    int aid = expandedInstanceAssIds[idx];
+                    int cur = 0;
+                    instCounters.TryGetValue(aid, out cur);
+                    expandedInstNums.Add(cur);
+                    instCounters[aid] = cur + 1;
+                }
+
+                for (int p = 1; p <= totalPlates; p++)
                 {
                     sw.WriteLine("  <plate>");
-                    sw.WriteLine(string.Format("    <metadata key=\"plater_id\" value=\"{0}\"/>", p + 1));
-                    sw.WriteLine(string.Format("    <metadata key=\"plater_name\" value=\"{0}-Toplu\"/>", p + 1));
+                    sw.WriteLine(string.Format("    <metadata key=\"plater_id\" value=\"{0}\"/>", p));
+                    sw.WriteLine(string.Format("    <metadata key=\"plater_name\" value=\"Sepet-Tabla-{0}\"/>", p));
                     sw.WriteLine("    <metadata key=\"locked\" value=\"false\"/>");
-                    sw.WriteLine("    <metadata key=\"filament_maps\" value=\"1 2 3 4\"/>");
+                    sw.WriteLine(string.Format("    <metadata key=\"filament_maps\" value=\"{0}\"/>", fmap.ToString()));
                     sw.WriteLine("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>");
                     sw.WriteLine("    <metadata key=\"top_file\" value=\"Metadata/top_1.png\"/>");
                     sw.WriteLine("    <metadata key=\"pick_file\" value=\"Metadata/pick_1.png\"/>");
-                    for (int i = 0; i < count; i++)
+                    for (int idx = 0; idx < totalItems; idx++)
                     {
-                        if (plateOf[i] != p) continue;
+                        if (itemPlates[idx] != p) continue;
                         sw.WriteLine("    <model_instance>");
-                        sw.WriteLine(string.Format("      <metadata key=\"object_id\" value=\"{0}\"/>", firstAssId + i));
-                        sw.WriteLine("      <metadata key=\"instance_id\" value=\"0\"/>");
-                        sw.WriteLine(string.Format("      <metadata key=\"identify_id\" value=\"{0}\"/>", 1000 + firstAssId + i));
+                        sw.WriteLine(string.Format("      <metadata key=\"object_id\" value=\"{0}\"/>", expandedInstanceAssIds[idx]));
+                        sw.WriteLine(string.Format("      <metadata key=\"instance_id\" value=\"{0}\"/>", expandedInstNums[idx]));
+                        sw.WriteLine(string.Format("      <metadata key=\"identify_id\" value=\"{0}\"/>", 1000 + idx));
                         sw.WriteLine("    </model_instance>");
                     }
                     sw.WriteLine("  </plate>");
                 }
                 sw.WriteLine("  <assemble>");
-                for (int i = 0; i < count; i++)
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture,
-                        "   <assemble_item object_id=\"{0}\" instance_id=\"0\" transform=\"{1} {2:F6} {3:F6} {4:F6} {5:F6}\" offset=\"0 0 0.6118\" />",
-                        firstAssId + i, itemRot, dynZScale, posX[i], posY[i], seqPosZ));
+                for (int idx = 0; idx < totalItems; idx++)
+                {
+                    sw.WriteLine(string.Format("   <assemble_item object_id=\"{0}\" instance_id=\"{1}\" transform=\"{2}\" offset=\"0 0 0\" />",
+                        expandedInstanceAssIds[idx], expandedInstNums[idx], itemTransforms[idx]));
+                }
                 sw.WriteLine("  </assemble>");
                 sw.WriteLine("</config>");
             }
 
-            // 7. Slicer ve Filament Ayarları
-            fullLog(string.Format("[5/5] Dilimleme parametreleri ({0}) ve 3 renkli {1} profili yapılandırılıyor...", isFastSpeed ? "HIZLI BASKI" : "YAVAŞ BASKI", matType));
-            string filProfileName = string.Format("Generic {0} (Klips)({1})", matType, Path.GetFileName(output3mf));
+            string[] slotProfileNames = new string[nColors];
+            string[] slotNormTemps = new string[nColors];
+            string[] slotInitTemps = new string[nColors];
+            for (int i = 0; i < nColors; i++)
+            {
+                string colHex = (i < palette.Count) ? palette[i] : "#FFFFFF";
+                ResolveSlotTempAndProfile(matType, output3mf, colHex, out slotInitTemps[i], out slotNormTemps[i], out slotProfileNames[i]);
+            }
+
+            string filProfileName = slotProfileNames[0];
             string inheritsFil = isPla ? "Generic PLA" : "Generic PETG";
-
-            string sOuterWallSpeed = isFastSpeed ? "80" : "30";
-            string sInnerWallSpeed = isFastSpeed ? "300" : "45";
-            string sSmallPerimeterSpeed = isFastSpeed ? "50" : "20";
-            string sSparseInfillSpeed = isFastSpeed ? "270" : "50";
-            string sTopSurfaceSpeed = isFastSpeed ? "200" : "30";
-            string sInitialLayerSpeed = isFastSpeed ? "50" : "18";
-            string sInitialLayerInfillSpeed = isFastSpeed ? "105" : "25";
-            string sTravelSpeed = isFastSpeed ? "500" : "250";
-            string sInitialLayerTravelSpeed = isFastSpeed ? "500" : "150";
-
-            string nozzleTemp = isPla ? "205" : "240";
-            string nozzleInitialTemp = isPla ? "215" : "235";
-            string rangeHigh = isPla ? "230" : "250";
+            string wallLoops = "3";
+            string nozzleTemp = slotNormTemps[0];
+            string nozzleInitialTemp = slotInitTemps[0];
+            string rangeHigh = isPla ? "230" : "265";
             string rangeLow = isPla ? "190" : "220";
-            string bedTemp = isPla ? (isFastSpeed ? "65" : "60") : "75";
+            string bedTemp = isPla ? ((isFastSpeed && !first.NoBrim) ? "65" : (first.NoBrim ? "65" : "60")) : "75";
             string bedInitialTemp = isPla ? "65" : "80";
-            string retLength = "1.0";
-            string retSpeed = "45";
-            string deretSpeed = "40";
-            string wipeDist = "3";
-            string fanMin = isPla ? "100" : "10";
-            string fanMax = isPla ? "100" : "60";
-            string flowRatio = "0.98";
-            string maxVolSpeed = isPla ? "16" : "12";
+            string fanMin = isPlaPlus ? "50" : (isPla ? "100" : (isPetgFast ? "15" : "10"));
+            string fanMax = isPlaPlus ? "65" : (isPla ? "100" : (isPetgFast ? "35" : "30"));
+            string maxVolSpeed = isPla ? "16" : (isPetgFast ? "15" : "12");
+            bool effFastSpeed = isFastSpeed;
+            double effLayerH = (first.LayerHeight > 0.05) ? first.LayerHeight : (isPetgFast ? 0.16 : 0.12);
+            string layerHStr = effLayerH.ToString("F2", CultureInfo.InvariantCulture);
+            string procInherits = "fdm_process_U1_" + layerHStr;
+            string btmShell = (effLayerH >= 0.15) ? "4" : "5";
+            string topShell = (Math.Abs(effLayerH - 0.16) < 0.01) ? "6" : "5";
+            string topThick = (effLayerH >= 0.15) ? "1.0" : "0.6";
+            string outerWallSpd = effFastSpeed ? (isPetgFast ? "105" : "80") : "30";
+            string smallPerimSpd = effFastSpeed ? (isPetgFast ? "65" : "50") : "20";
+            string procName = effFastSpeed
+                ? string.Format("{0}mm Standard @Snapmaker U1 (0.4 nozzle)", layerHStr)
+                : string.Format("{0}mm Color Mixing @Snapmaker U1 (0.4 nozzle)", layerHStr);
 
-            string layerHeightStr = layerHeight.ToString("F2", CultureInfo.InvariantCulture);
-            string procInherits = "fdm_process_U1_" + layerHeightStr;
-            string settingIdStr = (Math.Abs(layerHeight - 0.16) < 0.01) ? "GP107" : "GP004";
-            string btmShell = (layerHeight >= 0.15) ? "4" : "5";
-            string topShell = (Math.Abs(layerHeight - 0.16) < 0.01) ? "6" : "5";
-            string topThick = (layerHeight >= 0.15) ? "1.0" : "0.6";
-            string procName = isFastSpeed 
-                ? string.Format("{0}mm Standard @Snapmaker U1 (0.4 nozzle)", layerHeightStr) 
-                : string.Format("{0}mm Color Mixing @Snapmaker U1 (0.4 nozzle)", layerHeightStr);
+            Func<string, string[]> repN = v => { string[] a = new string[nColors]; for (int i = 0; i < nColors; i++) a[i] = v; return a; };
 
-            Action<string> updateProcess = path =>
+            string projPath = Path.Combine(tempDir, "Metadata", "project_settings.config");
+            if (File.Exists(projPath))
             {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "name", procName);
+                string json = File.ReadAllText(projPath, Encoding.UTF8);
                 json = SetJsonVal(json, "print_settings_id", procName);
-                json = SetJsonArray(json, "compatible_printers", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "from", "project");
+                json = SetJsonVal(json, "name", procName);
                 json = SetJsonVal(json, "inherits", procInherits);
-                json = SetJsonVal(json, "layer_height", layerHeightStr);
+                json = SetJsonVal(json, "layer_height", layerHStr);
                 json = SetJsonVal(json, "initial_layer_print_height", "0.20");
                 json = SetJsonVal(json, "bottom_shell_layers", btmShell);
                 json = SetJsonVal(json, "top_shell_layers", topShell);
                 json = SetJsonVal(json, "top_shell_thickness", topThick);
-                json = SetJsonVal(json, "support_top_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "support_bottom_z_distance", layerHeightStr);
+                json = SetJsonVal(json, "support_top_z_distance", layerHStr);
+                json = SetJsonVal(json, "support_bottom_z_distance", layerHStr);
                 json = SetJsonVal(json, "wall_generator", "classic");
                 json = SetJsonVal(json, "detect_thin_wall", "0");
                 json = SetJsonVal(json, "enable_arc_fitting", "0");
-                json = SetJsonVal(json, "line_width", "0.42");
-                json = SetJsonVal(json, "outer_wall_line_width", "0.42");
-                json = SetJsonVal(json, "inner_wall_line_width", "0.45");
-                json = SetJsonVal(json, "initial_layer_line_width", "0.50");
-                json = SetJsonVal(json, "wall_loops", "2");
-                json = SetJsonVal(json, "sparse_infill_density", "100%");
-                json = SetJsonVal(json, "sparse_infill_pattern", "rectilinear");
-                json = SetJsonVal(json, "outer_wall_speed", sOuterWallSpeed);
-                json = SetJsonVal(json, "inner_wall_speed", sInnerWallSpeed);
-                json = SetJsonVal(json, "small_perimeter_speed", sSmallPerimeterSpeed);
-                json = SetJsonVal(json, "sparse_infill_speed", sSparseInfillSpeed);
-                json = SetJsonVal(json, "top_surface_speed", sTopSurfaceSpeed);
-                json = SetJsonVal(json, "initial_layer_speed", sInitialLayerSpeed);
-                json = SetJsonVal(json, "initial_layer_infill_speed", sInitialLayerInfillSpeed);
-                json = SetJsonVal(json, "travel_speed", sTravelSpeed);
-                json = SetJsonVal(json, "initial_layer_travel_speed", sInitialLayerTravelSpeed);
-                json = SetJsonVal(json, "reduce_infill_retraction", "0");
-                json = SetJsonVal(json, "seam_position", "back");
-                json = SetJsonVal(json, "wipe_on_loops", "1");
-                json = SetJsonVal(json, "role_based_wipe_speed", "1");
-
-                // Auto brim (Kullanıcı talebi: outer 2mm / 0.14 gap)
-                json = SetJsonVal(json, "brim_type", "outer_only");
-                json = SetJsonVal(json, "brim_width", "2");
-                json = SetJsonVal(json, "brim_object_gap", "0.14");
-                json = SetJsonVal(json, "enable_auto_brim", "0");
-                json = SetJsonVal(json, "elefant_foot_compensation", "0");
-                if (json.Contains("brim_object_gap;brim_width;"))
+                json = SetJsonVal(json, "wall_loops", wallLoops);
+                json = SetJsonVal(json, "outer_wall_speed", outerWallSpd);
+                json = SetJsonVal(json, "small_perimeter_speed", smallPerimSpd);
+                json = SetJsonVal(json, "brim_type", effNoBrim ? "no_brim" : "outer_only");
+                json = SetJsonVal(json, "brim_width", effNoBrim ? "0" : "2");
+                if (isPla && first.NoBrim)
                 {
-                    json = json.Replace("brim_object_gap;brim_width;", "brim_object_gap;brim_type;brim_width;");
+                    json = SetJsonVal(json, "initial_layer_speed", "16");
+                    json = SetJsonVal(json, "initial_layer_infill_speed", "22");
+                    json = SetJsonVal(json, "auxiliary_fan", "0");
                 }
-
-                // Prime tower (Resmi Snapmaker U1 çoklu kafa: kaburgalı 30mm kule, 5mm brim, %120 aralık, 27mm3 prime)
-                json = ApplyU1PrimeTowerProcessSettings(json, true);
-
-                // İpliklenme ve duvar aşma önleme (Dış hatlardan kestirme geçişi engeller)
-                json = SetJsonVal(json, "reduce_crossing_wall", "1");
-                json = SetJsonVal(json, "max_travel_detour_distance", "30");
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateConfig = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "print_settings_id", procName);
-                json = SetJsonVal(json, "name", procName);
-                json = SetJsonVal(json, "setting_id", settingIdStr);
-                json = SetJsonVal(json, "inherits", procInherits);
-                json = SetJsonVal(json, "layer_height", layerHeightStr);
-                json = SetJsonVal(json, "initial_layer_print_height", "0.20");
-                json = SetJsonVal(json, "bottom_shell_layers", btmShell);
-                json = SetJsonVal(json, "top_shell_layers", topShell);
-                json = SetJsonVal(json, "top_shell_thickness", topThick);
-                json = SetJsonVal(json, "support_top_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "support_bottom_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "wall_generator", "classic");
-                json = SetJsonVal(json, "detect_thin_wall", "0");
-                json = SetJsonVal(json, "enable_arc_fitting", "0");
-                json = SetJsonVal(json, "line_width", "0.42");
-                json = SetJsonVal(json, "outer_wall_line_width", "0.42");
-                json = SetJsonVal(json, "inner_wall_line_width", "0.45");
-                json = SetJsonVal(json, "initial_layer_line_width", "0.50");
-                json = SetJsonVal(json, "wall_loops", "2");
-                json = SetJsonVal(json, "sparse_infill_density", "100%");
-                json = SetJsonVal(json, "sparse_infill_pattern", "rectilinear");
-                json = SetJsonVal(json, "outer_wall_speed", sOuterWallSpeed);
-                json = SetJsonVal(json, "inner_wall_speed", sInnerWallSpeed);
-                json = SetJsonVal(json, "small_perimeter_speed", sSmallPerimeterSpeed);
-                json = SetJsonVal(json, "sparse_infill_speed", sSparseInfillSpeed);
-                json = SetJsonVal(json, "top_surface_speed", sTopSurfaceSpeed);
-                json = SetJsonVal(json, "initial_layer_speed", sInitialLayerSpeed);
-                json = SetJsonVal(json, "initial_layer_infill_speed", sInitialLayerInfillSpeed);
-                json = SetJsonVal(json, "travel_speed", sTravelSpeed);
-                json = SetJsonVal(json, "initial_layer_travel_speed", sInitialLayerTravelSpeed);
-                json = SetJsonVal(json, "reduce_infill_retraction", "0");
-                json = SetJsonVal(json, "seam_position", "back");
-                json = SetJsonVal(json, "wipe_on_loops", "1");
-                json = SetJsonVal(json, "role_based_wipe_speed", "1");
-
-                // Auto brim (Kullanıcı talebi: outer 2mm / 0.14 gap)
-                json = SetJsonVal(json, "brim_type", "outer_only");
-                json = SetJsonVal(json, "brim_width", "2");
                 json = SetJsonVal(json, "brim_object_gap", "0.14");
+                json = EnsureProcessDiffSettings(json);
                 json = SetJsonVal(json, "enable_auto_brim", "0");
-                json = SetJsonVal(json, "elefant_foot_compensation", "0");
-
-                // Prime tower (Resmi Snapmaker U1 çoklu kafa kulesi + çakışmasız yatak konumu)
-                json = ApplyU1PrimeTowerProcessSettings(json, false);
-                json = ApplyU1PrimeTowerMachineSettings(json);
-                json = ApplyU1PrimeTowerFilamentSettings(json, 4, isPla);
-                json = SetJsonArray(json, "wipe_tower_x", "25", "25");
-                json = SetJsonArray(json, "wipe_tower_y", "195", "195");
-
-                // İpliklenme ve duvar aşma önleme
                 json = SetJsonVal(json, "reduce_crossing_wall", "1");
-                json = SetJsonVal(json, "max_travel_detour_distance", "30");
-
-                // TAM 3 Renk: 1=Renk1, 2=Renk2, 3=Renk3 (Kesinlikle 4. renk / sabit siyah YOK)
-                json = SetJsonArray(json, "filament_colour", fc[0], fc[1], fc[2], fc[3]);
-                json = SetJsonArray(json, "filament_type", matType, matType, matType, matType);
-                json = SetJsonArray(json, "filament_settings_id", filProfileName, filProfileName, filProfileName, filProfileName);
-                json = SetJsonArray(json, "nozzle_temperature", nozzleTemp, nozzleTemp, nozzleTemp, nozzleTemp);
-                json = SetJsonArray(json, "nozzle_temperature_initial_layer", nozzleInitialTemp, nozzleInitialTemp, nozzleInitialTemp, nozzleInitialTemp);
-                json = SetJsonArray(json, "nozzle_temperature_range_high", rangeHigh, rangeHigh, rangeHigh, rangeHigh);
-                json = SetJsonArray(json, "nozzle_temperature_range_low", rangeLow, rangeLow, rangeLow, rangeLow);
-                json = SetJsonArray(json, "hot_plate_temp", bedTemp, bedTemp, bedTemp, bedTemp);
-                json = SetJsonArray(json, "hot_plate_temp_initial_layer", bedInitialTemp, bedInitialTemp, bedInitialTemp, bedInitialTemp);
-                json = SetJsonArray(json, "textured_plate_temp", bedTemp, bedTemp, bedTemp, bedTemp);
-                json = SetJsonArray(json, "textured_plate_temp_initial_layer", bedInitialTemp, bedInitialTemp, bedInitialTemp, bedInitialTemp);
-                json = SetJsonArray(json, "filament_max_volumetric_speed", maxVolSpeed, maxVolSpeed, maxVolSpeed, maxVolSpeed);
-                json = SetJsonArray(json, "fan_min_speed", fanMin, fanMin, fanMin, fanMin);
-                json = SetJsonArray(json, "fan_max_speed", fanMax, fanMax, fanMax, fanMax);
-                json = SetJsonArray(json, "filament_flow_ratio", flowRatio, flowRatio, flowRatio, flowRatio);
-                json = SetJsonArray(json, "filament_retraction_length", retLength, retLength, retLength, retLength);
-                json = SetJsonArray(json, "filament_retraction_speed", retSpeed, retSpeed, retSpeed, retSpeed);
-                json = SetJsonArray(json, "filament_deretraction_speed", deretSpeed, deretSpeed, deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "filament_retract_when_changing_layer", "1", "1", "1", "1");
-                json = SetJsonArray(json, "filament_wipe", "1", "1", "1", "1");
-                json = SetJsonArray(json, "filament_wipe_distance", wipeDist, wipeDist, wipeDist, wipeDist);
-                json = SetJsonArray(json, "retraction_length", retLength, retLength, retLength, retLength);
-                json = SetJsonArray(json, "retraction_speed", retSpeed, retSpeed, retSpeed, retSpeed);
-                json = SetJsonArray(json, "deretraction_speed", deretSpeed, deretSpeed, deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "retract_before_wipe", "70%", "70%", "70%", "70%");
-                json = SetJsonArray(json, "wipe", "1", "1", "1", "1");
-                json = SetJsonArray(json, "wipe_distance", wipeDist, wipeDist, wipeDist, wipeDist);
-                json = SetJsonArray(json, "z_hop", "0", "0", "0", "0");
-
-                // Renk Geçiş Hacimleri (3x3 Flush & Purge Matrisi - Tam 3 Renk İçin Optimize Edildi)
-                json = SetJsonArray(json, "flush_volumes_matrix",
-                    "0",   "280", "280", "280",
-                    "280", "0",   "280", "280",
-                    "280", "280", "0",   "280",
-                    "280", "280", "280", "0");
-                json = SetJsonArray(json, "flush_volumes_vector", "280", "280", "280", "280");
-                json = SetJsonArray(json, "wiping_volumes_extruders", "280", "280", "280", "280");
-                json = SetJsonVal(json, "flush_multiplier", "1");
-
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateFilament = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonArray(json, "filament_settings_id", filProfileName);
-                json = SetJsonVal(json, "name", filProfileName);
-                json = SetJsonVal(json, "from", "project");
-                json = SetJsonVal(json, "inherits", inheritsFil);
-                json = SetJsonArray(json, "filament_type", matType);
-                json = SetJsonArray(json, "filament_vendor", "Generic");
-                json = SetJsonArray(json, "nozzle_temperature", nozzleTemp);
-                json = SetJsonArray(json, "nozzle_temperature_initial_layer", nozzleInitialTemp);
-                json = SetJsonArray(json, "nozzle_temperature_range_high", rangeHigh);
-                json = SetJsonArray(json, "nozzle_temperature_range_low", rangeLow);
-                json = SetJsonArray(json, "hot_plate_temp", bedTemp);
-                json = SetJsonArray(json, "hot_plate_temp_initial_layer", bedInitialTemp);
-                json = SetJsonArray(json, "textured_plate_temp", bedTemp);
-                json = SetJsonArray(json, "textured_plate_temp_initial_layer", bedInitialTemp);
-                json = SetJsonArray(json, "filament_max_volumetric_speed", maxVolSpeed);
-                json = SetJsonArray(json, "fan_min_speed", fanMin);
-                json = SetJsonArray(json, "fan_max_speed", fanMax);
-                json = SetJsonArray(json, "filament_flow_ratio", flowRatio);
-                json = SetJsonArray(json, "filament_retraction_length", retLength);
-                json = SetJsonArray(json, "filament_retraction_speed", retSpeed);
-                json = SetJsonArray(json, "filament_deretraction_speed", deretSpeed);
-                json = SetJsonArray(json, "filament_retract_when_changing_layer", "1");
-                json = SetJsonArray(json, "filament_wipe", "1");
-                json = SetJsonArray(json, "filament_wipe_distance", wipeDist);
-                json = SetJsonArray(json, "filament_retract_before_wipe", "70%");
-                json = SetJsonArray(json, "filament_z_hop", "0");
-                json = ApplyU1PrimeTowerFilamentSettings(json, 1, isPla);
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateMachine = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "name", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "printer_model", "Snapmaker U1");
-                json = SetJsonVal(json, "printer_settings_id", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "from", "project");
-                json = SetJsonVal(json, "default_print_profile", procName);
-                json = SetJsonArray(json, "compatible_printers", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonArray(json, "default_filament_profile", filProfileName, filProfileName, filProfileName, filProfileName);
-                json = SetJsonArray(json, "retraction_length", retLength, retLength, retLength, retLength);
-                json = SetJsonArray(json, "retraction_speed", retSpeed, retSpeed, retSpeed, retSpeed);
-                json = SetJsonArray(json, "deretraction_speed", deretSpeed, deretSpeed, deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "retract_before_wipe", "70%", "70%", "70%", "70%");
-                json = SetJsonArray(json, "wipe", "1", "1", "1", "1");
-                json = SetJsonArray(json, "wipe_distance", wipeDist, wipeDist, wipeDist, wipeDist);
-                json = SetJsonArray(json, "z_hop", "0", "0", "0", "0");
-                json = SetJsonArray(json, "retract_when_changing_layer", "1", "1", "1", "1");
+                json = SetJsonVal(json, "wipe_on_loops", "1");
+                json = ApplyU1PrimeTowerProcessSettings(json, false, isPla);
                 json = ApplyU1PrimeTowerMachineSettings(json);
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
+                json = ApplyU1PrimeTowerFilamentSettings(json, nColors, isPla);
+                json = SetJsonArray(json, "wipe_tower_x", repN("25"));
+                json = SetJsonArray(json, "wipe_tower_y", repN("195"));
 
-            updateProcess(Path.Combine(tempDir, "Metadata", "process_settings_1.config"));
-            updateConfig(Path.Combine(tempDir, "Metadata", "project_settings.config"));
-            updateFilament(Path.Combine(tempDir, "Metadata", "filament_settings_1.config"));
-            updateFilament(Path.Combine(tempDir, "Metadata", "filament_settings_2.config"));
+                json = SetJsonArray(json, "filament_colour", palette.ToArray());
+                json = SetJsonArray(json, "filament_type", repN(slicerFilType));
+                json = SetJsonArray(json, "filament_settings_id", slotProfileNames);
+                json = SetJsonArray(json, "nozzle_temperature", slotNormTemps);
+                json = SetJsonArray(json, "nozzle_temperature_initial_layer", slotInitTemps);
+                json = SetJsonArray(json, "nozzle_temperature_range_high", repN(rangeHigh));
+                json = SetJsonArray(json, "nozzle_temperature_range_low", repN(rangeLow));
+                json = SetJsonArray(json, "hot_plate_temp", repN(bedTemp));
+                json = SetJsonArray(json, "hot_plate_temp_initial_layer", repN(bedInitialTemp));
+                json = SetJsonArray(json, "textured_plate_temp", repN(bedTemp));
+                json = SetJsonArray(json, "textured_plate_temp_initial_layer", repN(bedInitialTemp));
+                json = SetJsonArray(json, "filament_max_volumetric_speed", repN(maxVolSpeed));
+                json = SetJsonArray(json, "fan_min_speed", repN(fanMin));
+                json = SetJsonArray(json, "fan_max_speed", repN(fanMax));
+                json = SetJsonArray(json, "filament_flow_ratio", repN("0.93"));
+                json = SetJsonArray(json, "filament_retraction_length", repN("1.0"));
+                json = SetJsonArray(json, "filament_retraction_speed", repN("45"));
+                json = SetJsonArray(json, "filament_deretraction_speed", repN("40"));
+                json = SetJsonArray(json, "filament_retract_when_changing_layer", repN("1"));
+                json = SetJsonArray(json, "filament_wipe", repN("1"));
+                json = SetJsonArray(json, "filament_wipe_distance", repN("3"));
+                json = SetJsonArray(json, "retraction_length", repN("1.0"));
+                json = SetJsonArray(json, "wipe_distance", repN("3"));
+                json = SetJsonArray(json, "z_hop", repN("0"));
 
-            // 3. filament config oluştur (Varsa 1'den kopyala ve güncelle)
+                string[] fmat = new string[nColors * nColors];
+                for (int r = 0; r < nColors; r++)
+                    for (int c = 0; c < nColors; c++)
+                        fmat[r * nColors + c] = (r == c) ? "0" : "240";
+                json = SetJsonArray(json, "flush_volumes_matrix", fmat);
+                json = SetJsonArray(json, "flush_volumes_vector", repN("240"));
+                json = SetJsonArray(json, "wiping_volumes_extruders", repN("240"));
+                File.WriteAllText(projPath, json, Encoding.UTF8);
+            }
+
             string fil1Path = Path.Combine(tempDir, "Metadata", "filament_settings_1.config");
-            for (int fi = 3; fi <= 4; fi++)
+            if (File.Exists(fil1Path))
             {
-                string filNPath = Path.Combine(tempDir, "Metadata", string.Format("filament_settings_{0}.config", fi));
-                if (File.Exists(fil1Path)) File.Copy(fil1Path, filNPath, true);
-                updateFilament(filNPath);
-            }
-            updateMachine(Path.Combine(tempDir, "Metadata", "machine_settings_1.config"));
-
-            // 4..16 gereksiz filamentleri sil (Projeyi TAM 3 RENK ile sınırla)
-            for (int fi = 5; fi <= 16; fi++)
-            {
-                string extraFil = Path.Combine(tempDir, "Metadata", string.Format("filament_settings_{0}.config", fi));
-                if (File.Exists(extraFil)) File.Delete(extraFil);
-            }
-
-            // JSON Metadata kaydet
-            RingConfig seqCfg = new RingConfig();
-            seqCfg.Mode = GeneratorMode.IsimliKlips;
-            seqCfg.TopText = names[0][0];
-            seqCfg.BotText = names[0][1];
-            seqCfg.FontTop = fontTop;
-            seqCfg.FontBot = fontBot;
-            seqCfg.TextHeightTopMm = textHeightTopMm;
-            seqCfg.TextHeightBotMm = textHeightBotMm;
-            seqCfg.CharGapTopMm = charGapTopMm;
-            seqCfg.CharGapBotMm = charGapBotMm;
-            seqCfg.WidthScaleTop = widthScaleTop;
-            seqCfg.WidthScaleBot = widthScaleBot;
-            seqCfg.StretchTop = stretchTop;
-            seqCfg.StretchBot = stretchBot;
-            seqCfg.EmbossMm = embossMm;
-            seqCfg.EmbedMm = embedMm;
-            seqCfg.OverhangChamferDeg = DefaultOverhangChamferDeg;
-            seqCfg.Material = material;
-            seqCfg.Color1Hex = fc[0];
-            seqCfg.Color2Hex = fc[1];
-            seqCfg.CreatedDate = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-
-            string configJsonPath = Path.Combine(tempDir, "Metadata", "pigeon_ring_config.json");
-            File.WriteAllText(configJsonPath, seqCfg.ToJson(), Encoding.UTF8);
-
-            // Ensure _rels/.rels
-            string rootRelsPath = Path.Combine(tempDir, "_rels", ".rels");
-            Directory.CreateDirectory(Path.GetDirectoryName(rootRelsPath));
-            using (StreamWriter sw = new StreamWriter(rootRelsPath, false, Encoding.UTF8))
-            {
-                sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-                sw.WriteLine("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
-                sw.WriteLine(" <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel-1\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>");
-                sw.WriteLine("</Relationships>");
+                string fjsonBase = File.ReadAllText(fil1Path, Encoding.UTF8);
+                fjsonBase = SetJsonVal(fjsonBase, "from", "project");
+                fjsonBase = SetJsonVal(fjsonBase, "inherits", inheritsFil);
+                fjsonBase = SetJsonArray(fjsonBase, "filament_type", slicerFilType);
+                fjsonBase = SetJsonArray(fjsonBase, "hot_plate_temp", bedTemp);
+                fjsonBase = SetJsonArray(fjsonBase, "hot_plate_temp_initial_layer", bedInitialTemp);
+                fjsonBase = SetJsonArray(fjsonBase, "textured_plate_temp", bedTemp);
+                fjsonBase = SetJsonArray(fjsonBase, "textured_plate_temp_initial_layer", bedInitialTemp);
+                fjsonBase = SetJsonArray(fjsonBase, "fan_min_speed", fanMin);
+                fjsonBase = SetJsonArray(fjsonBase, "fan_max_speed", fanMax);
+                fjsonBase = SetJsonArray(fjsonBase, "filament_flow_ratio", "0.93");
+                fjsonBase = SetJsonArray(fjsonBase, "filament_retraction_length", "1.0");
+                fjsonBase = SetJsonArray(fjsonBase, "filament_wipe_distance", "3");
+                fjsonBase = ApplyU1PrimeTowerFilamentSettings(fjsonBase, 1, isPla);
+                for (int s = 1; s <= nColors; s++)
+                {
+                    string fjson = SetJsonArray(fjsonBase, "filament_settings_id", slotProfileNames[s - 1]);
+                    fjson = SetJsonVal(fjson, "name", slotProfileNames[s - 1]);
+                    fjson = SetJsonArray(fjson, "nozzle_temperature", slotNormTemps[s - 1]);
+                    fjson = SetJsonArray(fjson, "nozzle_temperature_initial_layer", slotInitTemps[s - 1]);
+                    File.WriteAllText(Path.Combine(tempDir, "Metadata", string.Format("filament_settings_{0}.config", s)), fjson, Encoding.UTF8);
+                }
+                for (int s = nColors + 1; s <= 4; s++)
+                {
+                    string extra = Path.Combine(tempDir, "Metadata", string.Format("filament_settings_{0}.config", s));
+                    if (File.Exists(extra)) File.Delete(extra);
+                }
             }
 
-            // Özel font göm
+            string procPath = Path.Combine(tempDir, "Metadata", "process_settings_1.config");
+            if (File.Exists(procPath))
+            {
+                string pjson = File.ReadAllText(procPath, Encoding.UTF8);
+                pjson = SetJsonVal(pjson, "name", procName);
+                pjson = SetJsonVal(pjson, "print_settings_id", procName);
+                pjson = SetJsonVal(pjson, "from", "project");
+                pjson = SetJsonVal(pjson, "inherits", procInherits);
+                pjson = SetJsonVal(pjson, "layer_height", layerHStr);
+                pjson = SetJsonVal(pjson, "initial_layer_print_height", "0.20");
+                pjson = SetJsonVal(pjson, "bottom_shell_layers", btmShell);
+                pjson = SetJsonVal(pjson, "top_shell_layers", topShell);
+                pjson = SetJsonVal(pjson, "top_shell_thickness", topThick);
+                pjson = SetJsonVal(pjson, "support_top_z_distance", layerHStr);
+                pjson = SetJsonVal(pjson, "support_bottom_z_distance", layerHStr);
+                pjson = SetJsonVal(pjson, "wall_generator", "classic");
+                pjson = SetJsonVal(pjson, "detect_thin_wall", "0");
+                pjson = SetJsonVal(pjson, "wall_loops", wallLoops);
+                pjson = SetJsonVal(pjson, "outer_wall_speed", outerWallSpd);
+                pjson = SetJsonVal(pjson, "small_perimeter_speed", smallPerimSpd);
+                pjson = SetJsonVal(pjson, "brim_type", effNoBrim ? "no_brim" : "outer_only");
+                pjson = SetJsonVal(pjson, "brim_width", effNoBrim ? "0" : "2");
+                if (isPla && first.NoBrim)
+                {
+                    pjson = SetJsonVal(pjson, "initial_layer_speed", "16");
+                    pjson = SetJsonVal(pjson, "initial_layer_infill_speed", "22");
+                }
+                pjson = SetJsonVal(pjson, "enable_auto_brim", "0");
+                pjson = SetJsonVal(pjson, "prime_tower_brim_width", isPla ? "5" : "0");
+                pjson = SetJsonVal(pjson, "prime_tower_brim_chamfer", isPla ? "1" : "0");
+                pjson = SetJsonVal(pjson, "prime_tower_brim_chamfer_max_width", isPla ? "4" : "0");
+                pjson = EnsureProcessDiffSettings(pjson);
+                File.WriteAllText(procPath, pjson, Encoding.UTF8);
+            }
+
+            // Toplu .3mf dosyalarının "Yükle" ile tekrar açılabilmesi için config ve sepet listesini göm
             try
             {
-                string metaFontsDir = Path.Combine(tempDir, "Metadata", "Fonts");
-                string fontFile = FontManager.GetFontFilePath(fontTop);
-                if (!string.IsNullOrEmpty(fontFile) && File.Exists(fontFile))
+                RingConfig bCfg = new RingConfig
                 {
-                    Directory.CreateDirectory(metaFontsDir);
-                    string dest = Path.Combine(metaFontsDir, Path.GetFileName(fontFile));
-                    File.Copy(fontFile, dest, true);
-                    fullLog(string.Format("  -> Özel font 3MF içine gömüldü: {0}", Path.GetFileName(fontFile)));
-                }
+                    Mode = first.Mode,
+                    TopText = first.TopText ?? "",
+                    BotText = first.BotText ?? "",
+                    FontTop = first.FontTop ?? "Trebuchet MS",
+                    FontBot = first.FontBot ?? "Trebuchet MS",
+                    TextHeightTopMm = first.TextHeightTop,
+                    TextHeightBotMm = first.TextHeightBot,
+                    CharGapTopMm = first.CharGapTop,
+                    CharGapBotMm = first.CharGapBot,
+                    WidthScaleTop = first.BoldnessTop,
+                    WidthScaleBot = first.BoldnessBot,
+                    StretchTop = first.StretchTop,
+                    StretchBot = first.StretchBot,
+                    UseSoftG = first.UseTurkishFix,
+                    StartNum = first.SeqStart,
+                    EndNum = first.SeqEnd,
+                    IncludeGender = first.SeqIncludeGender,
+                    SeqFont = first.SeqFont ?? "Trebuchet MS",
+                    SeqTextHeightMm = first.SeqHeight,
+                    SeqCharGapMm = first.SeqGap,
+                    SeqWidthScale = first.SeqBoldness,
+                    SeqStretch = first.SeqStretch,
+                    SeqLayerHeight = effLayerH,
+                    EmbossMm = first.EmbossMm,
+                    EmbedMm = first.EmbedMm,
+                    OverhangChamferDeg = first.ChamferDeg,
+                    ModelHeightMm = NormalizeModelHeightMm(first.ModelHeightMm),
+                    Material = matType,
+                    SpeedProfile = isFastSpeed ? "fast" : "slow",
+                    NoBrim = effNoBrim,
+                    FlatBgColorHex = first.IsTwoColorBody ? "#18181B" : (first.Color1Hex ?? "#18181B"),
+                    FlatTextColorHex = first.IsTwoColorBody ? "#FFFFFF" : (first.Color2Hex ?? "#FFFFFF"),
+                    DualBotColorHex = first.IsTwoColorBody ? (first.Color1Hex ?? "#EAB308") : "#EAB308",
+                    DualTopColorHex = first.IsTwoColorBody ? (first.Color2Hex ?? "#DC2626") : "#DC2626",
+                    DualTextColorHex = first.Color3Hex ?? "#18181B",
+                    CreatedDate = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+                };
+                File.WriteAllText(Path.Combine(tempDir, "Metadata", "pigeon_ring_config.json"), bCfg.ToJson(), Encoding.UTF8);
+                File.WriteAllText(Path.Combine(tempDir, "Metadata", "pigeon_basket.txt"), MainForm.SerializeBasketItems(items), Encoding.UTF8);
             }
             catch { }
 
-            // ZIP paketi oluştur
-            CleanResidualMetadata(tempDir);
-
             if (File.Exists(output3mf)) File.Delete(output3mf);
             CreateZipArchive(tempDir, output3mf);
-
-            // Bilgi raporu kaydet
-            try
-            {
-                string infoPath = Path.Combine(Path.GetDirectoryName(output3mf), Path.GetFileNameWithoutExtension(output3mf) + "_bilgi.txt");
-                StringBuilder rep = new StringBuilder();
-                rep.AppendLine(seqCfg.ToReportText(Path.GetFileName(output3mf)));
-                rep.AppendLine("TOPLU ÜRETİM");
-                rep.AppendLine(string.Format("Filamentler: F1={0}  F2={1}  F3={2}  F4={3}", fc[0], fc[1], fc[2], fc[3]));
-                foreach (var nm in names)
-                    rep.AppendLine(IsSeqEntry(nm) ? string.Format("Numara: {0}", nm[0]) : string.Format("İsim: {0} / {1}", nm[0], nm[1]));
-                foreach (var cb in combos)
-                    rep.AppendLine(string.Format("Renk çifti: koyu F{0} + açık F{1}, isim başına {2} adet", cb[0], cb[1], cb[2]));
-                rep.AppendLine(string.Format("Toplam: {0} klips, {1} tabla", count, plateCount));
-                File.WriteAllText(infoPath, rep.ToString(), Encoding.UTF8);
-                fullLog(string.Format("Ayar ve Bilgi Raporu Kaydedildi: {0}", Path.GetFileName(infoPath)));
-            }
-            catch (Exception exInfo)
-            {
-                fullLog("Bilgi raporu kaydedilemedi: " + exInfo.Message);
-            }
-
             try { Directory.Delete(tempDir, true); } catch { }
 
-            fullLog(string.Format("BAŞARILI: '{0}' toplu projesi oluşturuldu ({1} klips, {2} tabla)!\n", output3mf, count, plateCount));
+            fullLog(string.Format("BAŞARILI: '{0}' sepet projesi üretildi ({1} klips, {2} tabla, {3} renk).", output3mf, totalItems, totalPlates, nColors));
             return true;
         }
         catch (Exception ex)
         {
-            fullLog(string.Format("KRİTİK HATA: {0}\n{1}", ex.Message, ex.StackTrace));
+            fullLog("HATA (Sepet): " + ex.Message);
             return false;
         }
-    }
-
-    // ==========================================
-    // 6. CORE 3MF GENERATION ENGINE (İSİMLİ KLİPS & MARKA TİPİ)
-    // ==========================================
-    public static bool ExecuteGeneration(string topText, string botText, string backup3mf, string output3mf, 
-                                         double embossMm, double embedMm, 
-                                         string fontTop, string fontBot, 
-                                         double textHeightTopMm, double textHeightBotMm, 
-                                         double charGapTopMm, double charGapBotMm, 
-                                         double widthScaleTop, double widthScaleBot,
-                                         Action<string> log, string material = "PLA",
-                                         string color1Hex = "#FFFF00", string color2Hex = "#FF0000",
-                                         double stretchTop = 100.0, double stretchBot = 100.0,
-                                         bool isMarkaTipi = false,
-                                         string speedProfile = "fast",
-                                         bool useTurkishFix = true,
-                                         bool autoSpread = false)
-    {
-        string logPath = Path.Combine(GetAppDataDir(), "generator.log");
-        Action<string> fullLog = s =>
-        {
-            try { File.AppendAllText(logPath, s + "\r\n", Encoding.UTF8); } catch { }
-            if (log != null) log(s);
-            try { Console.WriteLine(s); } catch { }
-        };
-
-        try
-        {
-            if (string.IsNullOrEmpty(fontTop)) fontTop = "Trebuchet MS";
-            if (string.IsNullOrEmpty(fontBot)) fontBot = fontTop;
-
-            bool isPla = string.Equals(material, "PLA", StringComparison.OrdinalIgnoreCase);
-            string matType = isPla ? "PLA" : "PETG";
-            bool isFastSpeed = string.Equals(speedProfile, "fast", StringComparison.OrdinalIgnoreCase) || string.IsNullOrEmpty(speedProfile);
-
-            topText = ConvertSpecialTurkishUpperLetters(topText, useTurkishFix);
-            botText = ConvertSpecialTurkishUpperLetters(botText, useTurkishFix);
-            string dOnly = "";
-            foreach (char c in botText) if (char.IsDigit(c)) dOnly += c;
-            if (dOnly.Length == 10 || dOnly.Length == 11 || (dOnly.Length >= 12 && dOnly.StartsWith("90")) || dOnly.Length == 15)
-            {
-                botText = FormatPhoneNumber(dOnly);
-            }
-
-            fullLog(string.Format("=== {0} Çift Tablalı 3MF Üretici Başlatıldı ===", isMarkaTipi ? "MARKA TİPİ (Dairesel Halka)" : "GÜVERCİN İSİMLİ KLİPS"));
-            fullLog(string.Format("Tarih/Saat: {0}", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")));
-            fullLog(string.Format("Seçilen Malzeme (Filament): {0}", matType));
-            fullLog(string.Format("Baskı Renkleri (Tam 2 Renk): 1={0} (Renk 1) | 2={1} (Renk 2)", color1Hex, color2Hex));
-            fullLog("Hedef: 2 Ayrı Tabla (Tabla 1: Düz Renk • Tabla 2: Çift Renk)");
-            fullLog(string.Format("Baskı Hız Profili: {0} ({1})", isFastSpeed ? "HIZLI BASKI" : "YAVAŞ BASKI", isFastSpeed ? "Standart Hızlar: 50 / 80 / 300 mm/s" : "Güvenli İlk Katman: 18 / 30 / 45 mm/s"));
-            fullLog(string.Format("Üst Yazı: '{0}' (Font: {1}, Boy: {2:F2}mm, Dikey: %{3:0}, Gap: {4:F2}mm, Boldness: {5:F2}mm)", topText, fontTop, textHeightTopMm, stretchTop, charGapTopMm, widthScaleTop));
-            fullLog(string.Format("Alt Yazı: '{0}' (Font: {1}, Boy: {2:F2}mm, Dikey: %{3:0}, Gap: {4:F2}mm, Boldness: {5:F2}mm)", botText, fontBot, textHeightBotMm, stretchBot, charGapBotMm, widthScaleBot));
-            fullLog(string.Format("Geometri: Emboss={0:F2}mm, Embed={1:F2}mm, Toplam Yükseklik=9.00mm (Z=0.00mm Tabla)", embossMm, embedMm));
-            fullLog(DefaultOverhangChamferDeg > 0.0
-                ? string.Format(CultureInfo.InvariantCulture, "Sarkma Önleyici Pah: {0:0}° (harf alt kenarları eğimli, desteksiz basılır)", DefaultOverhangChamferDeg)
-                : "Sarkma Önleyici Pah: KAPALI (radyal yan duvarlar)");
-
-            if (!File.Exists(backup3mf))
-            {
-                fullLog(string.Format("HATA: Şablon dosya bulunamadı: {0}", backup3mf));
-                return false;
-            }
-
-            RingConfig currentConfig = new RingConfig();
-            currentConfig.Mode = isMarkaTipi ? GeneratorMode.MarkaTipi : GeneratorMode.IsimliKlips;
-            currentConfig.TopText = topText;
-            currentConfig.BotText = botText;
-            currentConfig.FontTop = fontTop;
-            currentConfig.FontBot = fontBot;
-            currentConfig.TextHeightTopMm = textHeightTopMm;
-            currentConfig.CharGapTopMm = charGapTopMm;
-            currentConfig.WidthScaleTop = widthScaleTop;
-            currentConfig.StretchTop = stretchTop;
-            currentConfig.TextHeightBotMm = textHeightBotMm;
-            currentConfig.CharGapBotMm = charGapBotMm;
-            currentConfig.WidthScaleBot = widthScaleBot;
-            currentConfig.StretchBot = stretchBot;
-            currentConfig.EmbossMm = embossMm;
-            currentConfig.EmbedMm = embedMm;
-            currentConfig.OverhangChamferDeg = DefaultOverhangChamferDeg;
-            currentConfig.Material = matType;
-            currentConfig.SpeedProfile = isFastSpeed ? "fast" : "slow";
-            currentConfig.Color1Hex = color1Hex;
-            currentConfig.Color2Hex = color2Hex;
-            currentConfig.CreatedDate = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
-
-            // Extract template ring XML
-            fullLog("[1/5] Şablon dosyasından halka geometrisi okunuyor...");
-            string ringXml = "";
-            using (ZipArchive zip = ZipFile.OpenRead(backup3mf))
-            {
-                foreach (var e in zip.Entries)
-                {
-                    if (e.FullName.EndsWith(".model", StringComparison.OrdinalIgnoreCase) && !e.FullName.Contains("3dmodel.model"))
-                    {
-                        using (StreamReader sr = new StreamReader(e.Open(), Encoding.UTF8))
-                        {
-                            ringXml = sr.ReadToEnd();
-                        }
-                        break;
-                    }
-                }
-                if (string.IsNullOrEmpty(ringXml))
-                {
-                    var mEntry = zip.GetEntry("3D/3dmodel.model");
-                    if (mEntry != null)
-                    {
-                        using (StreamReader sr = new StreamReader(mEntry.Open(), Encoding.UTF8))
-                        {
-                            ringXml = sr.ReadToEnd();
-                        }
-                    }
-                }
-            }
-
-            if (string.IsNullOrEmpty(ringXml))
-            {
-                fullLog("HATA: Şablon zip içinde halka model XML verisi bulunamadı.");
-                return false;
-            }
-
-            // Ham tek parça gövdeyi oku, dinamik Z ölçeğini hesapla ve Use-Surface örnekleyici kur
-            SolidMesh wholeRing = ParseMeshFromModelXml(ringXml);
-            List<string> twoColorPaint;
-            SolidMesh twoColorRing = BuildTwoColorBody(wholeRing, out twoColorPaint);
-            fullLog(string.Format("Çift renk gövde: alt yarı R1, üst yarı R2 (sınır tam orta yükseklikte, {0} -> {1} üçgen, gövde tek parça).",
-                wholeRing.Triangles.Count, twoColorRing.Triangles.Count));
-            int plate2RingId = 2;
-            double origMinZ = double.MaxValue, origMaxZ = double.MinValue;
-            foreach (var v in wholeRing.Vertices) { if (v.z < origMinZ) origMinZ = v.z; if (v.z > origMaxZ) origMaxZ = v.z; }
-            double origH = (origMaxZ > origMinZ) ? (origMaxZ - origMinZ) : (isMarkaTipi ? 8.000 : 7.168);
-            double splitZ = (origMinZ + origMaxZ) * 0.5;
-            double dynZScale = 9.000 / origH;
-            double zHalfLocal = origH * 0.5;
-            double centerZTopLocal = splitZ + zHalfLocal * 0.5;
-            double centerZBotLocal = splitZ - zHalfLocal * 0.5;
-            double compTz = isMarkaTipi ? 0.0 : -0.616014361;
-            double isimPosZ = -(origMinZ + compTz) * dynZScale;
-
-            RingSurfaceSampler surfaceSampler = new RingSurfaceSampler(wholeRing, 0.0, isMarkaTipi ? 0.0 : -0.2754);
-
-            fullLog("[2/5] Tek parça 9 mm gövde korunuyor (bölme yok)...");
-            fullLog(string.Format("  -> Tek Parça Gövde: {0} köşe, {1} üçgen | Z=[{2:F3}, {3:F3}] (dynZScale={4:F6})", wholeRing.Vertices.Count, wholeRing.Triangles.Count, origMinZ, origMaxZ, dynZScale));
-
-            // Generate cylindrical text meshes (Use-Surface + <= 0.15mm Per-Glyph)
-            fullLog("[3/5] Use-Surface silindirik kabartma yazı geometrisi üretiliyor...");
-            SolidMesh textTop, textBot;
-
-            if (isMarkaTipi)
-            {
-                const double maxSpanMarka = 310.0;
-                const double centerAngleMarka = 234.082;
-                LastTextFitNote = null;
-                textTop = GenerateDistributedCylindricalText(topText, fontTop, textHeightTopMm, centerZTopLocal, centerAngleMarka, embedMm, embossMm, dynZScale, charGapTopMm, 0, widthScaleTop, maxSpanMarka, stretchTop / 100.0, true, 4.50, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpread);
-                if (LastTextFitNote != null) fullLog(LastTextFitNote);
-                LastTextFitNote = null;
-                textBot = GenerateDistributedCylindricalText(botText, fontBot, textHeightBotMm, centerZBotLocal, centerAngleMarka, embedMm, embossMm, dynZScale, charGapBotMm, 0, widthScaleBot, maxSpanMarka, stretchBot / 100.0, true, 4.50, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpread);
-                if (LastTextFitNote != null) fullLog(LastTextFitNote);
-            }
-            else
-            {
-                const double maxSpanIsimli = 258.0;
-                const double centerAngleIsimli = 236.0;
-                LastTextFitNote = null;
-                textTop = GenerateDistributedCylindricalText(topText, fontTop, textHeightTopMm, centerZTopLocal, centerAngleIsimli, embedMm, embossMm, dynZScale, charGapTopMm, 0, widthScaleTop, maxSpanIsimli, stretchTop / 100.0, false, 0.0, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpread);
-                if (LastTextFitNote != null) fullLog(LastTextFitNote);
-                LastTextFitNote = null;
-                textBot = GenerateDistributedCylindricalText(botText, fontBot, textHeightBotMm, centerZBotLocal, centerAngleIsimli, embedMm, embossMm, dynZScale, charGapBotMm, 0, widthScaleBot, maxSpanIsimli, stretchBot / 100.0, false, 0.0, 0.0, useTurkishFix, surfaceSampler, -1.0, autoSpread);
-                if (LastTextFitNote != null) fullLog(LastTextFitNote);
-            }
-
-            double zMinTop = double.MaxValue, zMaxTop = double.MinValue;
-            foreach (var v in textTop.Vertices) { if (v.z < zMinTop) zMinTop = v.z; if (v.z > zMaxTop) zMaxTop = v.z; }
-            fullLog(string.Format("  -> DEBUG textTop Z bounds: min={0:F3}, max={1:F3}, center={2:F3}", zMinTop, zMaxTop, (zMinTop + zMaxTop) * 0.5));
-            double zMinBot = double.MaxValue, zMaxBot = double.MinValue;
-            foreach (var v in textBot.Vertices) { if (v.z < zMinBot) zMinBot = v.z; if (v.z > zMaxBot) zMaxBot = v.z; }
-            fullLog(string.Format("  -> DEBUG textBot Z bounds: min={0:F3}, max={1:F3}, center={2:F3}", zMinBot, zMaxBot, (zMinBot + zMaxBot) * 0.5));
-
-            fullLog(string.Format("  -> Üst Yazı '{0}': {1} köşe, {2} üçgen", topText, textTop.Vertices.Count, textTop.Triangles.Count));
-            fullLog(string.Format("  -> Alt Yazı '{0}': {1} köşe, {2} üçgen", botText, textBot.Vertices.Count, textBot.Triangles.Count));
-
-            // Setup temporary build directory
-            fullLog("[4/5] Multi-plate (Çift Tabla) 3MF proje yapısı inşa ediliyor...");
-            string tempDir = Path.Combine(Path.GetTempPath(), "pigeon_" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(tempDir);
-
-            using (ZipArchive zip = ZipFile.OpenRead(backup3mf))
-            {
-                foreach (var e in zip.Entries)
-                {
-                    if (string.IsNullOrEmpty(e.Name) || e.FullName.EndsWith("/") || e.FullName.EndsWith(@"\"))
-                        continue;
-                    if (e.FullName.StartsWith("3D/Objects/", StringComparison.OrdinalIgnoreCase) ||
-                        e.FullName.StartsWith("3D/_rels/", StringComparison.OrdinalIgnoreCase))
-                        continue;
-
-                    string destPath = Path.Combine(tempDir, e.FullName.Replace('/', Path.DirectorySeparatorChar));
-                    Directory.CreateDirectory(Path.GetDirectoryName(destPath));
-                    e.ExtractToFile(destPath, true);
-                }
-            }
-
-            // Write 3D/3dmodel.model: Object 1=ring_whole, 2=ring_lower, 3=ring_upper, 4=text_top, 5=text_bot, 6=Plate1, 7=Plate2
-            string model3DPath = Path.Combine(tempDir, "3D", "3dmodel.model");
-            using (StreamWriter sw = new StreamWriter(model3DPath, false, Encoding.UTF8))
-            {
-                sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-                sw.WriteLine("<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"http://schemas.microsoft.com/3dmanufacturing/core/2015/02\">");
-                sw.WriteLine(" <metadata name=\"Application\">Snapmaker_Orca-1.10.1</metadata>");
-                sw.WriteLine(" <metadata name=\"Snapmaker_Orca:3mfVersion\">1</metadata>");
-                sw.WriteLine(string.Format(" <metadata name=\"PigeonRingConfig\">{0}</metadata>", System.Net.WebUtility.HtmlEncode(currentConfig.ToJson())));
-                sw.WriteLine(" <resources>");
-
-                // Object 1: ring_whole (Tabla 1, düz renk gövde, boyasız)
-                // Object 2: ring_cift_renk (Tabla 2, alt yarı R1 / üst yarı R2 boyalı aynı gövde)
-                WriteRingObject(sw, 1, wholeRing, null);
-                WriteRingObject(sw, 2, twoColorRing, twoColorPaint);
-
-                // Object 4: text_top
-                sw.WriteLine("  <object id=\"4\" type=\"model\">");
-                sw.WriteLine("   <mesh>");
-                sw.WriteLine("    <vertices>");
-                foreach (var v in textTop.Vertices)
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "     <vertex x=\"{0:F6}\" y=\"{1:F6}\" z=\"{2:F6}\"/>", v.x, v.y, v.z));
-                sw.WriteLine("    </vertices>");
-                sw.WriteLine("    <triangles>");
-                foreach (var t in textTop.Triangles)
-                    sw.WriteLine(string.Format("     <triangle v1=\"{0}\" v2=\"{1}\" v3=\"{2}\"/>", t.v1, t.v2, t.v3));
-                sw.WriteLine("    </triangles>");
-                sw.WriteLine("   </mesh>");
-                sw.WriteLine("  </object>");
-
-                // Object 5: text_bot
-                sw.WriteLine("  <object id=\"5\" type=\"model\">");
-                sw.WriteLine("   <mesh>");
-                sw.WriteLine("    <vertices>");
-                foreach (var v in textBot.Vertices)
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "     <vertex x=\"{0:F6}\" y=\"{1:F6}\" z=\"{2:F6}\"/>", v.x, v.y, v.z));
-                sw.WriteLine("    </vertices>");
-                sw.WriteLine("    <triangles>");
-                foreach (var t in textBot.Triangles)
-                    sw.WriteLine(string.Format("     <triangle v1=\"{0}\" v2=\"{1}\" v3=\"{2}\"/>", t.v1, t.v2, t.v3));
-                sw.WriteLine("    </triangles>");
-                sw.WriteLine("   </mesh>");
-                sw.WriteLine("  </object>");
-
-                string compTransStr = isMarkaTipi
-                    ? "1 0 0 0 1 0 0 0 1 0 0 0"
-                    : string.Format(CultureInfo.InvariantCulture, "1 0 0 0 1 0 0 0 1 -0.237974882 -0.0705842972 {0:F9}", compTz);
-
-                // Object 6: Assembly (Tabla 1 - Düz Renk, Tek Parça Gövde)
-                sw.WriteLine("  <object id=\"6\" type=\"model\">");
-                sw.WriteLine("   <components>");
-                sw.WriteLine(string.Format("    <component objectid=\"1\" transform=\"{0}\"/>", compTransStr));
-                sw.WriteLine(string.Format("    <component objectid=\"4\" transform=\"{0}\"/>", compTransStr));
-                sw.WriteLine(string.Format("    <component objectid=\"5\" transform=\"{0}\"/>", compTransStr));
-                sw.WriteLine("   </components>");
-                sw.WriteLine("  </object>");
-
-                // Object 7: Assembly (Tabla 2 - Çift Renk Gövde)
-                sw.WriteLine("  <object id=\"7\" type=\"model\">");
-                sw.WriteLine("   <components>");
-                sw.WriteLine(string.Format("    <component objectid=\"{0}\" transform=\"{1}\"/>", plate2RingId, compTransStr));
-                sw.WriteLine(string.Format("    <component objectid=\"4\" transform=\"{0}\"/>", compTransStr));
-                sw.WriteLine(string.Format("    <component objectid=\"5\" transform=\"{0}\"/>", compTransStr));
-                sw.WriteLine("   </components>");
-                sw.WriteLine("  </object>");
-                sw.WriteLine(" </resources>");
-
-                // Build Section: Tabla 1 (X ~135) ve Tabla 2 (X ~485)
-                sw.WriteLine(" <build>");
-                if (isMarkaTipi)
-                {
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "  <item objectid=\"6\" transform=\"1.01230882 0.733301334 0 -0.733301334 1.01230882 0 0 0 {0:F6} 135.5 136.000001 {1:F6}\" printable=\"1\"/>", dynZScale, isimPosZ));
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "  <item objectid=\"7\" transform=\"1.01230882 0.733301334 0 -0.733301334 1.01230882 0 0 0 {0:F6} 485.5 136.000001 {1:F6}\" printable=\"1\"/>", dynZScale, isimPosZ));
-                }
-                else
-                {
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "  <item objectid=\"6\" transform=\"0.99526140220630832 0.09723549392239929 0 -0.09723549392239929 0.99526140220630832 0 0 0 {0:F6} 160.40744893373503 135.99137609914587 {1:F8}\" printable=\"1\"/>", dynZScale, isimPosZ));
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "  <item objectid=\"7\" transform=\"0.99526140220630832 0.09723549392239929 0 -0.09723549392239929 0.99526140220630832 0 0 0 {0:F6} 510.40744893373503 135.99137609914587 {1:F8}\" printable=\"1\"/>", dynZScale, isimPosZ));
-                }
-                sw.WriteLine(" </build>");
-                sw.WriteLine("</model>");
-            }
-
-            // Update Metadata/model_settings.config
-            string modelSettingsPath = Path.Combine(tempDir, "Metadata", "model_settings.config");
-            using (StreamWriter sw = new StreamWriter(modelSettingsPath, false, Encoding.UTF8))
-            {
-                sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-                sw.WriteLine("<config>");
-
-                // Object 6: Tabla 1 - Düz Renk (Tek Parça Gövde id=1 -> Ext 1, Yazılar id=4,5 -> Ext 2)
-                sw.WriteLine("  <object id=\"6\">");
-                sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}_DuzRenk\"/>", isMarkaTipi ? "MarkaTipi" : "PigeonRing"));
-                sw.WriteLine("    <part id=\"1\" subtype=\"normal_part\">");
-                sw.WriteLine("      <metadata key=\"name\" value=\"ring_whole\"/>");
-                sw.WriteLine("      <metadata key=\"extruder\" value=\"1\"/>");
-                sw.WriteLine("    </part>");
-                sw.WriteLine("    <part id=\"4\" subtype=\"normal_part\">");
-                sw.WriteLine("      <metadata key=\"name\" value=\"text_top\"/>");
-                sw.WriteLine("      <metadata key=\"extruder\" value=\"2\"/>");
-                sw.WriteLine("    </part>");
-                sw.WriteLine("    <part id=\"5\" subtype=\"normal_part\">");
-                sw.WriteLine("      <metadata key=\"name\" value=\"text_bot\"/>");
-                sw.WriteLine("      <metadata key=\"extruder\" value=\"2\"/>");
-                sw.WriteLine("    </part>");
-                sw.WriteLine("  </object>");
-
-                // Object 7: Tabla 2 - Çift Renk Gövde (alt yarı R1, üst yarı R2 boyalı; üst yazı R1, alt yazı R2)
-                // Gövde boyanamadıysa eski davranış: tek renk gövde, iki yazı da R2
-                sw.WriteLine("  <object id=\"7\">");
-                sw.WriteLine(string.Format("    <metadata key=\"name\" value=\"{0}_CiftRenk\"/>", isMarkaTipi ? "MarkaTipi" : "PigeonRing"));
-                sw.WriteLine(string.Format("    <part id=\"{0}\" subtype=\"normal_part\">", plate2RingId));
-                sw.WriteLine(string.Format("      <metadata key=\"name\" value=\"{0}\"/>", twoColorPaint != null ? "ring_cift_renk" : "ring_whole"));
-                sw.WriteLine("      <metadata key=\"extruder\" value=\"1\"/>");
-                sw.WriteLine("    </part>");
-                sw.WriteLine("    <part id=\"4\" subtype=\"normal_part\">");
-                sw.WriteLine("      <metadata key=\"name\" value=\"text_top\"/>");
-                sw.WriteLine(string.Format("      <metadata key=\"extruder\" value=\"{0}\"/>", twoColorPaint != null ? 1 : 2));
-                sw.WriteLine("    </part>");
-                sw.WriteLine("    <part id=\"5\" subtype=\"normal_part\">");
-                sw.WriteLine("      <metadata key=\"name\" value=\"text_bot\"/>");
-                sw.WriteLine("      <metadata key=\"extruder\" value=\"2\"/>");
-                sw.WriteLine("    </part>");
-                sw.WriteLine("  </object>");
-
-                sw.WriteLine("  <plate>");
-                sw.WriteLine("    <metadata key=\"plater_id\" value=\"1\"/>");
-                sw.WriteLine("    <metadata key=\"plater_name\" value=\"1-Duz Renk\"/>");
-                sw.WriteLine("    <metadata key=\"locked\" value=\"false\"/>");
-                sw.WriteLine("    <metadata key=\"filament_maps\" value=\"1 2\"/>");
-                sw.WriteLine("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>");
-                sw.WriteLine("    <metadata key=\"top_file\" value=\"Metadata/top_1.png\"/>");
-                sw.WriteLine("    <metadata key=\"pick_file\" value=\"Metadata/pick_1.png\"/>");
-                sw.WriteLine("    <model_instance>");
-                sw.WriteLine("      <metadata key=\"object_id\" value=\"6\"/>");
-                sw.WriteLine("      <metadata key=\"instance_id\" value=\"0\"/>");
-                sw.WriteLine("      <metadata key=\"identify_id\" value=\"444\"/>");
-                sw.WriteLine("    </model_instance>");
-                sw.WriteLine("  </plate>");
-
-                sw.WriteLine("  <plate>");
-                sw.WriteLine("    <metadata key=\"plater_id\" value=\"2\"/>");
-                sw.WriteLine("    <metadata key=\"plater_name\" value=\"2-Cift Renk\"/>");
-                sw.WriteLine("    <metadata key=\"locked\" value=\"false\"/>");
-                sw.WriteLine("    <metadata key=\"filament_maps\" value=\"1 2\"/>");
-                sw.WriteLine("    <metadata key=\"thumbnail_file\" value=\"Metadata/plate_1.png\"/>");
-                sw.WriteLine("    <metadata key=\"top_file\" value=\"Metadata/top_1.png\"/>");
-                sw.WriteLine("    <metadata key=\"pick_file\" value=\"Metadata/pick_1.png\"/>");
-                sw.WriteLine("    <model_instance>");
-                sw.WriteLine("      <metadata key=\"object_id\" value=\"7\"/>");
-                sw.WriteLine("      <metadata key=\"instance_id\" value=\"0\"/>");
-                sw.WriteLine("      <metadata key=\"identify_id\" value=\"445\"/>");
-                sw.WriteLine("    </model_instance>");
-                sw.WriteLine("  </plate>");
-
-                sw.WriteLine("  <assemble>");
-                if (isMarkaTipi)
-                {
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "   <assemble_item object_id=\"6\" instance_id=\"0\" transform=\"1.01230882 0.733301334 0 -0.733301334 1.01230882 0 0 0 {0:F6} 135.5 136.000001 {1:F6}\" offset=\"0 0 0\" />", dynZScale, isimPosZ));
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "   <assemble_item object_id=\"7\" instance_id=\"0\" transform=\"1.01230882 0.733301334 0 -0.733301334 1.01230882 0 0 0 {0:F6} 485.5 136.000001 {1:F6}\" offset=\"0 0 0\" />", dynZScale, isimPosZ));
-                }
-                else
-                {
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "   <assemble_item object_id=\"6\" instance_id=\"0\" transform=\"0.99526140220630832 0.09723549392239929 0 -0.09723549392239929 0.99526140220630832 0 0 0 {0:F6} 160.40744893373503 135.99137609914587 {1:F8}\" offset=\"0 4.7683715799999999e-07 0\" />", dynZScale, isimPosZ));
-                    sw.WriteLine(string.Format(CultureInfo.InvariantCulture, "   <assemble_item object_id=\"7\" instance_id=\"0\" transform=\"0.99526140220630832 0.09723549392239929 0 -0.09723549392239929 0.99526140220630832 0 0 0 {0:F6} 510.40744893373503 135.99137609914587 {1:F8}\" offset=\"0 4.7683715799999999e-07 0\" />", dynZScale, isimPosZ));
-                }
-                sw.WriteLine("  </assemble>");
-                sw.WriteLine("</config>");
-            }
-
-            // Apply optimal process settings inside 3MF (STRICTLY 2 FILAMENTS, COMPACT 22MM PRIME TOWER)
-            fullLog(string.Format("[5/5] Dilimleme parametreleri ({0}) ve 2 renkli {1} profili uygulanıyor...", isFastSpeed ? "HIZLI BASKI" : "YAVAŞ BASKI", matType));
-            string filProfileName = string.Format("Generic {0} (Klips)({1})", matType, Path.GetFileName(output3mf));
-            string inheritsFil = isPla ? "Generic PLA" : "Generic PETG";
-
-            string sOuterWallSpeed = isFastSpeed ? "80" : "30";
-            string sInnerWallSpeed = isFastSpeed ? "300" : "45";
-            string sSmallPerimeterSpeed = isFastSpeed ? "50" : "20";
-            string sSparseInfillSpeed = isFastSpeed ? "270" : "50";
-            string sTopSurfaceSpeed = isFastSpeed ? "200" : "30";
-            string sInitialLayerSpeed = isFastSpeed ? "50" : "18";
-            string sInitialLayerInfillSpeed = isFastSpeed ? "105" : "25";
-            string sTravelSpeed = isFastSpeed ? "500" : "250";
-            string sInitialLayerTravelSpeed = isFastSpeed ? "500" : "150";
-
-            string nozzleTemp = isPla ? "205" : "240";
-            string nozzleInitialTemp = isPla ? "215" : "235";
-            string rangeHigh = isPla ? "230" : "250";
-            string rangeLow = isPla ? "190" : "220";
-            string bedTemp = isPla ? (isFastSpeed ? "65" : "60") : "75";
-            string bedInitialTemp = isPla ? "65" : "80";
-            string retLength = "1.0";
-            string retSpeed = "45";
-            string deretSpeed = "40";
-            string wipeDist = "3";
-            string fanMin = isPla ? "100" : "10";
-            string fanMax = isPla ? "100" : "60";
-            string flowRatio = "0.98";
-            string maxVolSpeed = isPla ? "16" : "12";
-
-            double layerHeight = 0.12;
-            string layerHeightStr = layerHeight.ToString("F2", CultureInfo.InvariantCulture);
-            string procInherits = "fdm_process_U1_" + layerHeightStr;
-            string settingIdStr = "GP004";
-            string btmShell = "5";
-            string topShell = "5";
-            string topThick = "0.6";
-            string procName = isFastSpeed 
-                ? string.Format("{0}mm Standard @Snapmaker U1 (0.4 nozzle)", layerHeightStr) 
-                : string.Format("{0}mm Color Mixing @Snapmaker U1 (0.4 nozzle)", layerHeightStr);
-
-            Action<string> updateConfig = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "print_settings_id", procName);
-                json = SetJsonVal(json, "name", procName);
-                json = SetJsonVal(json, "setting_id", settingIdStr);
-                json = SetJsonVal(json, "inherits", procInherits);
-                json = SetJsonVal(json, "layer_height", layerHeightStr);
-                json = SetJsonVal(json, "initial_layer_print_height", "0.20");
-                json = SetJsonVal(json, "bottom_shell_layers", btmShell);
-                json = SetJsonVal(json, "top_shell_layers", topShell);
-                json = SetJsonVal(json, "top_shell_thickness", topThick);
-                json = SetJsonVal(json, "support_top_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "support_bottom_z_distance", layerHeightStr);
-                json = SetJsonVal(json, "wall_generator", "classic");
-                json = SetJsonVal(json, "detect_thin_wall", "0");
-                json = SetJsonVal(json, "enable_arc_fitting", "0");
-                json = SetJsonVal(json, "line_width", "0.42");
-                json = SetJsonVal(json, "outer_wall_line_width", "0.42");
-                json = SetJsonVal(json, "inner_wall_line_width", "0.45");
-                json = SetJsonVal(json, "initial_layer_line_width", "0.50");
-                json = SetJsonVal(json, "wall_loops", "2");
-                json = SetJsonVal(json, "sparse_infill_density", "100%");
-                json = SetJsonVal(json, "sparse_infill_pattern", "rectilinear");
-                json = SetJsonVal(json, "outer_wall_speed", sOuterWallSpeed);
-                json = SetJsonVal(json, "inner_wall_speed", sInnerWallSpeed);
-                json = SetJsonVal(json, "small_perimeter_speed", sSmallPerimeterSpeed);
-                json = SetJsonVal(json, "sparse_infill_speed", sSparseInfillSpeed);
-                json = SetJsonVal(json, "top_surface_speed", sTopSurfaceSpeed);
-                json = SetJsonVal(json, "initial_layer_speed", sInitialLayerSpeed);
-                json = SetJsonVal(json, "initial_layer_infill_speed", sInitialLayerInfillSpeed);
-                json = SetJsonVal(json, "travel_speed", sTravelSpeed);
-                json = SetJsonVal(json, "initial_layer_travel_speed", sInitialLayerTravelSpeed);
-                json = SetJsonVal(json, "reduce_infill_retraction", "0");
-                json = SetJsonVal(json, "seam_position", "back");
-                json = SetJsonVal(json, "wipe_on_loops", "1");
-                json = SetJsonVal(json, "role_based_wipe_speed", "1");
-
-                // Auto brim ayarları (Kullanıcı talebi: outer 2mm / 0.14 gap)
-                json = SetJsonVal(json, "brim_type", "outer_only");
-                json = SetJsonVal(json, "brim_width", "2");
-                json = SetJsonVal(json, "brim_object_gap", "0.14");
-                json = SetJsonVal(json, "enable_auto_brim", "0");
-                json = SetJsonVal(json, "elefant_foot_compensation", "0");
-                // OrcaSlicer / Bambu Studio override listesi: Proje ayarlarının dilimleyicide ZORUNLU olarak geçerli kılınması
-                if (json.Contains("brim_object_gap;"))
-                {
-                    if (!json.Contains("brim_type;"))
-                        json = json.Replace("brim_object_gap;", "brim_object_gap;brim_type;");
-                }
-
-                // Prime tower (Resmi Snapmaker U1 çoklu kafa: kaburgalı 30mm kule, 5mm brim, %120 aralık, 27mm3 prime)
-                json = ApplyU1PrimeTowerProcessSettings(json, false);
-                json = ApplyU1PrimeTowerMachineSettings(json);
-                json = ApplyU1PrimeTowerFilamentSettings(json, 2, isPla);
-                json = SetJsonArray(json, "wipe_tower_x", "25", "25");
-                json = SetJsonArray(json, "wipe_tower_y", "195", "195");
-
-                // İpliklenme ve duvar aşma önleme
-                json = SetJsonVal(json, "reduce_crossing_wall", "1");
-                json = SetJsonVal(json, "max_travel_detour_distance", "30");
-
-                // TAM VE KESİNLİKLE 2 RENK (Kullanıcı talebi: 3 renk hatası kesin giderildi!)
-                json = SetJsonArray(json, "filament_colour", color1Hex, color2Hex);
-                json = SetJsonArray(json, "filament_type", matType, matType);
-                json = SetJsonArray(json, "filament_settings_id", filProfileName, filProfileName);
-                json = SetJsonArray(json, "nozzle_temperature", nozzleTemp, nozzleTemp);
-                json = SetJsonArray(json, "nozzle_temperature_initial_layer", nozzleInitialTemp, nozzleInitialTemp);
-                json = SetJsonArray(json, "nozzle_temperature_range_high", rangeHigh, rangeHigh);
-                json = SetJsonArray(json, "nozzle_temperature_range_low", rangeLow, rangeLow);
-                json = SetJsonArray(json, "hot_plate_temp", bedTemp, bedTemp);
-                json = SetJsonArray(json, "hot_plate_temp_initial_layer", bedInitialTemp, bedInitialTemp);
-                json = SetJsonArray(json, "textured_plate_temp", bedTemp, bedTemp);
-                json = SetJsonArray(json, "textured_plate_temp_initial_layer", bedInitialTemp, bedInitialTemp);
-                json = SetJsonArray(json, "filament_max_volumetric_speed", maxVolSpeed, maxVolSpeed);
-                json = SetJsonArray(json, "fan_min_speed", fanMin, fanMin);
-                json = SetJsonArray(json, "fan_max_speed", fanMax, fanMax);
-                json = SetJsonArray(json, "filament_flow_ratio", flowRatio, flowRatio);
-                json = SetJsonArray(json, "filament_retraction_length", retLength, retLength);
-                json = SetJsonArray(json, "filament_retraction_speed", retSpeed, retSpeed);
-                json = SetJsonArray(json, "filament_deretraction_speed", deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "filament_retract_when_changing_layer", "1", "1");
-                json = SetJsonArray(json, "filament_wipe", "1", "1");
-                json = SetJsonArray(json, "filament_wipe_distance", wipeDist, wipeDist);
-                json = SetJsonArray(json, "retraction_length", retLength, retLength);
-                json = SetJsonArray(json, "retraction_speed", retSpeed, retSpeed);
-                json = SetJsonArray(json, "deretraction_speed", deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "retract_before_wipe", "70%", "70%");
-                json = SetJsonArray(json, "wipe", "1", "1");
-                json = SetJsonArray(json, "wipe_distance", wipeDist, wipeDist);
-                json = SetJsonArray(json, "z_hop", "0", "0");
-
-                // Renk Geçiş Hacimleri (Kırmızı -> Sarı bulaşmasını %100 önler)
-                json = SetJsonArray(json, "flush_volumes_matrix", "0", "180", "320", "0");
-                json = SetJsonArray(json, "flush_volumes_vector", "180", "320");
-                json = SetJsonArray(json, "wiping_volumes_extruders", "180", "320");
-                json = SetJsonVal(json, "flush_multiplier", "1");
-
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateFilament = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonArray(json, "filament_settings_id", filProfileName);
-                json = SetJsonVal(json, "name", filProfileName);
-                json = SetJsonVal(json, "from", "project");
-                json = SetJsonVal(json, "inherits", inheritsFil);
-                json = SetJsonArray(json, "filament_type", matType);
-                json = SetJsonArray(json, "filament_vendor", "Generic");
-                json = SetJsonArray(json, "nozzle_temperature", nozzleTemp);
-                json = SetJsonArray(json, "nozzle_temperature_initial_layer", nozzleInitialTemp);
-                json = SetJsonArray(json, "nozzle_temperature_range_high", rangeHigh);
-                json = SetJsonArray(json, "nozzle_temperature_range_low", rangeLow);
-                json = SetJsonArray(json, "hot_plate_temp", bedTemp);
-                json = SetJsonArray(json, "hot_plate_temp_initial_layer", bedInitialTemp);
-                json = SetJsonArray(json, "textured_plate_temp", bedTemp);
-                json = SetJsonArray(json, "textured_plate_temp_initial_layer", bedInitialTemp);
-                json = SetJsonArray(json, "filament_max_volumetric_speed", maxVolSpeed);
-                json = SetJsonArray(json, "fan_min_speed", fanMin);
-                json = SetJsonArray(json, "fan_max_speed", fanMax);
-                json = SetJsonArray(json, "filament_flow_ratio", flowRatio);
-                json = SetJsonArray(json, "filament_retraction_length", retLength);
-                json = SetJsonArray(json, "filament_retraction_speed", retSpeed);
-                json = SetJsonArray(json, "filament_deretraction_speed", deretSpeed);
-                json = SetJsonArray(json, "filament_retract_when_changing_layer", "1");
-                json = SetJsonArray(json, "filament_wipe", "1");
-                json = SetJsonArray(json, "filament_wipe_distance", wipeDist);
-                json = SetJsonArray(json, "filament_retract_before_wipe", "70%");
-                json = SetJsonArray(json, "filament_z_hop", "0");
-                json = ApplyU1PrimeTowerFilamentSettings(json, 1, isPla);
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateProcess = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "name", procName);
-                json = SetJsonVal(json, "print_settings_id", procName);
-                json = SetJsonArray(json, "compatible_printers", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "from", "project");
-                json = SetJsonVal(json, "inherits", "fdm_process_U1_0.12");
-                json = SetJsonVal(json, "layer_height", layerHeightStr);
-                json = SetJsonVal(json, "initial_layer_print_height", "0.20");
-                json = SetJsonVal(json, "wall_generator", "classic");
-                json = SetJsonVal(json, "detect_thin_wall", "0");
-                json = SetJsonVal(json, "enable_arc_fitting", "0");
-                json = SetJsonVal(json, "line_width", "0.42");
-                json = SetJsonVal(json, "outer_wall_line_width", "0.42");
-                json = SetJsonVal(json, "inner_wall_line_width", "0.45");
-                json = SetJsonVal(json, "initial_layer_line_width", "0.50");
-                json = SetJsonVal(json, "wall_loops", "2");
-                json = SetJsonVal(json, "sparse_infill_density", "100%");
-                json = SetJsonVal(json, "sparse_infill_pattern", "rectilinear");
-                json = SetJsonVal(json, "outer_wall_speed", sOuterWallSpeed);
-                json = SetJsonVal(json, "inner_wall_speed", sInnerWallSpeed);
-                json = SetJsonVal(json, "small_perimeter_speed", sSmallPerimeterSpeed);
-                json = SetJsonVal(json, "sparse_infill_speed", sSparseInfillSpeed);
-                json = SetJsonVal(json, "top_surface_speed", sTopSurfaceSpeed);
-                json = SetJsonVal(json, "initial_layer_speed", sInitialLayerSpeed);
-                json = SetJsonVal(json, "initial_layer_infill_speed", sInitialLayerInfillSpeed);
-                json = SetJsonVal(json, "travel_speed", sTravelSpeed);
-                json = SetJsonVal(json, "initial_layer_travel_speed", sInitialLayerTravelSpeed);
-                json = SetJsonVal(json, "seam_position", "back");
-
-                // Auto brim (Kullanıcı talebi: outer 2mm / 0.14 gap)
-                json = SetJsonVal(json, "brim_type", "outer_only");
-                json = SetJsonVal(json, "brim_width", "2");
-                json = SetJsonVal(json, "brim_object_gap", "0.14");
-                json = SetJsonVal(json, "enable_auto_brim", "0");
-                json = SetJsonVal(json, "elefant_foot_compensation", "0");
-
-                // Prime tower (Resmi Snapmaker U1 çoklu kafa: kaburgalı 30mm kule, 5mm brim, %120 aralık, 27mm3 prime)
-                json = ApplyU1PrimeTowerProcessSettings(json, true);
-
-                // İpliklenme ve duvar aşma önleme
-                json = SetJsonVal(json, "reduce_crossing_wall", "1");
-                json = SetJsonVal(json, "max_travel_detour_distance", "30");
-                json = SetJsonVal(json, "wipe_on_loops", "1");
-                json = SetJsonVal(json, "role_based_wipe_speed", "1");
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            Action<string> updateMachine = path =>
-            {
-                if (!File.Exists(path)) return;
-                string json = File.ReadAllText(path, Encoding.UTF8);
-                json = SetJsonVal(json, "name", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "printer_model", "Snapmaker U1");
-                json = SetJsonVal(json, "printer_settings_id", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonVal(json, "from", "project");
-                json = SetJsonVal(json, "default_print_profile", procName);
-                json = SetJsonArray(json, "compatible_printers", "Snapmaker U1 (0.4 nozzle)");
-                json = SetJsonArray(json, "default_filament_profile", filProfileName, filProfileName);
-                json = SetJsonArray(json, "retraction_length", retLength, retLength);
-                json = SetJsonArray(json, "retraction_speed", retSpeed, retSpeed);
-                json = SetJsonArray(json, "deretraction_speed", deretSpeed, deretSpeed);
-                json = SetJsonArray(json, "retract_before_wipe", "70%", "70%");
-                json = SetJsonArray(json, "wipe", "1", "1");
-                json = SetJsonArray(json, "wipe_distance", wipeDist, wipeDist);
-                json = SetJsonArray(json, "z_hop", "0", "0");
-                json = SetJsonArray(json, "retract_when_changing_layer", "1", "1");
-                json = ApplyU1PrimeTowerMachineSettings(json);
-                File.WriteAllText(path, json, Encoding.UTF8);
-            };
-
-            updateProcess(Path.Combine(tempDir, "Metadata", "process_settings_1.config"));
-            updateConfig(Path.Combine(tempDir, "Metadata", "project_settings.config"));
-            updateFilament(Path.Combine(tempDir, "Metadata", "filament_settings_1.config"));
-            updateFilament(Path.Combine(tempDir, "Metadata", "filament_settings_2.config"));
-            updateMachine(Path.Combine(tempDir, "Metadata", "machine_settings_1.config"));
-
-            // 3. ve sonraki gereksiz filament dosyalarını sil (Sadece 2 renk kalmasını sağlar)
-            for (int fi = 3; fi <= 16; fi++)
-            {
-                string extraFil = Path.Combine(tempDir, "Metadata", string.Format("filament_settings_{0}.config", fi));
-                if (File.Exists(extraFil)) File.Delete(extraFil);
-            }
-
-            // Save embedded JSON metadata in Metadata/pigeon_ring_config.json
-            string configJsonPath = Path.Combine(tempDir, "Metadata", "pigeon_ring_config.json");
-            File.WriteAllText(configJsonPath, currentConfig.ToJson(), Encoding.UTF8);
-
-            // Clean relations and ensure root _rels/.rels
-            string rootRelsPath = Path.Combine(tempDir, "_rels", ".rels");
-            Directory.CreateDirectory(Path.GetDirectoryName(rootRelsPath));
-            using (StreamWriter sw = new StreamWriter(rootRelsPath, false, Encoding.UTF8))
-            {
-                sw.WriteLine("<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
-                sw.WriteLine("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
-                sw.WriteLine(" <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel-1\" Type=\"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel\"/>");
-                sw.WriteLine("</Relationships>");
-            }
-
-            // 3MF içine özel fontları göm
-            try
-            {
-                string metaFontsDir = Path.Combine(tempDir, "Metadata", "Fonts");
-                string topFontFile = FontManager.GetFontFilePath(fontTop);
-                if (!string.IsNullOrEmpty(topFontFile) && File.Exists(topFontFile))
-                {
-                    Directory.CreateDirectory(metaFontsDir);
-                    string dest = Path.Combine(metaFontsDir, Path.GetFileName(topFontFile));
-                    File.Copy(topFontFile, dest, true);
-                    fullLog(string.Format("  -> Özel font 3MF içine gömüldü: {0}", Path.GetFileName(topFontFile)));
-                }
-                string botFontFile = FontManager.GetFontFilePath(fontBot);
-                if (!string.IsNullOrEmpty(botFontFile) && File.Exists(botFontFile))
-                {
-                    Directory.CreateDirectory(metaFontsDir);
-                    string dest = Path.Combine(metaFontsDir, Path.GetFileName(botFontFile));
-                    if (!File.Exists(dest))
-                    {
-                        File.Copy(botFontFile, dest, true);
-                        fullLog(string.Format("  -> Özel font 3MF içine gömüldü: {0}", Path.GetFileName(botFontFile)));
-                    }
-                }
-            }
-            catch { }
-
-            // Pack into final 3MF archive
-            CleanResidualMetadata(tempDir);
-
-            if (File.Exists(output3mf)) File.Delete(output3mf);
-            CreateZipArchive(tempDir, output3mf);
-
-            // Save companion _bilgi.txt next to the .3mf file
-            try
-            {
-                string infoPath = Path.Combine(Path.GetDirectoryName(output3mf), Path.GetFileNameWithoutExtension(output3mf) + "_bilgi.txt");
-                File.WriteAllText(infoPath, currentConfig.ToReportText(Path.GetFileName(output3mf)), Encoding.UTF8);
-                fullLog(string.Format("Ayar ve Bilgi Raporu Kaydedildi: {0}", Path.GetFileName(infoPath)));
-            }
-            catch (Exception exInfo)
-            {
-                fullLog("Bilgi raporu kaydedilemedi: " + exInfo.Message);
-            }
-
-            // Cleanup temp dir
-            try { Directory.Delete(tempDir, true); } catch { }
-
-            fullLog(string.Format("BAŞARILI: '{0}' çift tablalı projesi kusursuz şekilde üretildi!\n", output3mf));
-            return true;
-        }
-        catch (Exception ex)
-        {
-            fullLog(string.Format("KRİTİK HATA: {0}\n{1}", ex.Message, ex.StackTrace));
-            return false;
-        }
-    }
-
-    public static bool ExecuteGeneration(string topText, string botText, string backup3mf, string output3mf, 
-                                         double embossMm, double embedMm, 
-                                         string fontTop, string fontBot, 
-                                         double textHeightMm, double charGapMm, double widthScale,
-                                         Action<string> log, string material = "PLA",
-                                         string color1Hex = "#FFFF00", string color2Hex = "#FF0000")
-    {
-        return ExecuteGeneration(topText, botText, backup3mf, output3mf, embossMm, embedMm, fontTop, fontBot, textHeightMm, textHeightMm, charGapMm, charGapMm, widthScale, widthScale, log, material, color1Hex, color2Hex);
-    }
-
-    public static bool ExecuteGeneration(string topText, string botText, string backup3mf, string output3mf, 
-                                         double embossMm, double embedMm, 
-                                         string fontName, double textHeightMm, double charGapMm, double widthScale,
-                                         Action<string> log, string material = "PLA",
-                                         string color1Hex = "#FFFF00", string color2Hex = "#FF0000")
-    {
-        return ExecuteGeneration(topText, botText, backup3mf, output3mf, embossMm, embedMm, fontName, fontName, textHeightMm, textHeightMm, charGapMm, charGapMm, widthScale, widthScale, log, material, color1Hex, color2Hex);
     }
 
     private static string SetJsonVal(string json, string key, string val)
@@ -5900,7 +6066,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         return arr;
     }
 
-    private static string ApplyU1PrimeTowerProcessSettings(string json, bool isProcessFileOnly)
+    private static string ApplyU1PrimeTowerProcessSettings(string json, bool isProcessFileOnly, bool isPla = true)
     {
         if (isProcessFileOnly)
         {
@@ -5910,9 +6076,9 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
         json = SetJsonVal(json, "enable_prime_tower", "1");
         json = SetJsonVal(json, "prime_tower_width", "30");
-        json = SetJsonVal(json, "prime_tower_brim_width", "5");
-        json = SetJsonVal(json, "prime_tower_brim_chamfer", "1");
-        json = SetJsonVal(json, "prime_tower_brim_chamfer_max_width", "4");
+        json = SetJsonVal(json, "prime_tower_brim_width", isPla ? "5" : "0");
+        json = SetJsonVal(json, "prime_tower_brim_chamfer", isPla ? "1" : "0");
+        json = SetJsonVal(json, "prime_tower_brim_chamfer_max_width", isPla ? "4" : "0");
         json = SetJsonVal(json, "prime_tower_enable_framework", "0");
         json = SetJsonVal(json, "prime_volume", "27");
         json = SetJsonVal(json, "wipe_tower_wall_type", "rib");
@@ -6103,6 +6269,38 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             try { Directory.CreateDirectory(dir); } catch { }
         }
         return dir;
+    }
+
+    private static bool userSettingsMigrated = false;
+
+    public static string GetUserSettingsDir()
+    {
+        string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
+        string dir = Path.Combine(exeDir, "Ayarlar");
+        try
+        {
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            if (!userSettingsMigrated)
+            {
+                userSettingsMigrated = true;
+                string legacyDir = GetAppDataDir();
+                string[] files = new string[] { "last_settings.json", "combinator_slots.txt", "color_temp_overrides.txt", "print_history.txt" };
+                foreach (string fn in files)
+                {
+                    string src = Path.Combine(legacyDir, fn);
+                    string dst = Path.Combine(dir, fn);
+                    if (File.Exists(src) && !File.Exists(dst))
+                    {
+                        try { File.Copy(src, dst, false); } catch { }
+                    }
+                }
+            }
+            return dir;
+        }
+        catch
+        {
+            return GetAppDataDir();
+        }
     }
 
     public static string GetTemplatesDir()
@@ -6388,7 +6586,9 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         private CardPanel grpBot;
         private TextBox txtTopText;
         private CheckBox chkSoftG;
-        private CheckBox chkAutoSpread;
+        private CheckBox chkAutoSpreadTop;
+        private CheckBox chkAutoSpreadBot;
+        private CheckBox chkAutoSpreadSeq;
         private TextBox txtBotText;
         private ComboBox cmbFontTop;
         private ComboBox cmbFontBot;
@@ -6404,6 +6604,8 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         private Button btnSyncFonts;
         private Button btnLoadCustomFont;
         private Button btnOpenFontsFolder;
+        private ModernButton btnColorTemp;
+        private SwatchButton[] printerSlotChips = new SwatchButton[4];
 
         // Sıralı Klips Kontrolleri
         private CardPanel grpSeqNums;
@@ -6416,6 +6618,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         private NumericUpDown numSeqStart;
         private NumericUpDown numSeqEnd;
         private CheckBox chkIncludeGender;
+        private TextBox txtSeqCustom;
         private Label lblSeqTotalCount;
         private ComboBox cmbSeqFont;
         private TextBox txtSeqFontFilter;
@@ -6424,39 +6627,56 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         private NumericUpDown numSeqStretch;
         private NumericUpDown numSeqGap;
         private NumericUpDown numSeqWidth;
-        private ComboBox cmbSeqLayerHeight;
 
         // Ortak Geometri, Malzeme & Renk Kontrolleri
         private CardPanel grpParams;
+        private ComboBox cmbLayerHeight;
         private NumericUpDown numEmboss;
         private NumericUpDown numEmbed;
         private NumericUpDown numChamfer;
         private ComboBox cmbMaterial;
-        private TextBox txtBakPath;
+        private ComboBox cmbModelHeight;
+        private double lastSyncedModelHeightMm = 9.00;
+        private ModernButton btnAdvancedGeo;
+        private Label lblPreviewSummary;
+        private string selectedBakPath = "";
         private Button btnBrowseBak;
 
         // Önizleme & İşlem Butonları
         private DoubleBufferedPanel pnlFontPreview;
         private CardPanel grpPreview;
         private Label lblScaleInfo;
+        private Label lblColorCount;
+        private Label lblDualColors;
         private ComboBox cmbColorPresets;
-        private Button btnColor1;
-        private Button btnColor2;
-        private Button btnColor3;
+        private List<Color[]> colorPresetColors = new List<Color[]>();
+        private bool isUpdatingColorPresets = false;
+        private SwatchButton btnColorFlatBg;
+        private SwatchButton btnColorFlatText;
+        private SwatchButton btnColorDualBot;
+        private SwatchButton btnColorDualTop;
+        private SwatchButton btnColorDualText;
         private Button btnSwapColors;
-        private Color currentColor1 = Color.FromArgb(234, 179, 8); // Sarı (Extruder 1 - Alt Gövde)
-        private Color currentColor2 = Color.FromArgb(220, 38, 38); // Kırmızı (Extruder 2 - Üst Gövde)
-        private Color currentColor3 = Color.FromArgb(255, 255, 255); // Beyaz (Extruder 3 - Sıralı Yazı Rengi)
+        private Button btnSwapFlatColors;
+        private Panel pnlFlatColorBox;
+        private Panel pnlDualColorBox;
+        private Color flatBgColor = Color.FromArgb(24, 24, 27);      // Düz Klips Zemin (Siyah)
+        private Color flatTextColor = Color.FromArgb(255, 255, 255); // Düz Klips Yazı (Beyaz)
+        private Color dualBotColor = Color.FromArgb(234, 179, 8);    // Çift Renk Alt Şerit (Sarı)
+        private Color dualTopColor = Color.FromArgb(220, 38, 38);    // Çift Renk Üst Şerit (Kırmızı)
+        private Color dualTextColor = Color.FromArgb(24, 24, 27);    // Çift Renk Yazı (Özel renk seçilirse)
+        private bool isDualTextCross = true;
 
         private Button btnGenerate;
-
-        private ModernButton btnPreview;
         private RadioButton rbSpeedFast;
         private RadioButton rbSpeedSlow;
         private Button btnOpenOrca;
         private Button btnOpenFolder;
         private Button btnLoad3mf;
         private Button btnViewInfo;
+        private Button btnHistory;
+        private Button btnContacts;
+        private ToggleSwitch chkNoBrim;
         private TextBox txtLog;
         private string lastGeneratedPath = "";
 
@@ -6464,119 +6684,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         private bool isUpdatingTopText = false;
         private bool isUpdatingBotText = false;
 
-        public class DoubleBufferedPanel : Panel
-        {
-            public DoubleBufferedPanel()
-            {
-                this.DoubleBuffered = true;
-                this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
-                this.UpdateStyles();
-            }
-        }
-
-        public MainForm()
-        {
-            InitializeComponent();
-            try
-            {
-                string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.ico");
-                if (File.Exists(icoPath))
-                {
-                    this.Icon = new Icon(icoPath);
-                }
-                else
-                {
-                    Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                    if (exeIcon != null) this.Icon = exeIcon;
-                }
-            }
-            catch { }
-        }
-
-
-
-        // ==========================================
-        // TASARIM SİSTEMİ (tek kaynak: renkler, yazı tipleri, ızgara)
-        // ==========================================
-        private static readonly Color UiBg = Color.FromArgb(243, 245, 249);        // pencere zemini
-        private static readonly Color UiCard = Color.White;                        // kart zemini
-        private static readonly Color UiBorder = Color.FromArgb(226, 230, 238);    // kart kenarı
-        private static readonly Color UiField = Color.FromArgb(214, 219, 228);     // girdi kenarı
-        private static readonly Color UiFieldHover = Color.FromArgb(180, 188, 202);
-        private static readonly Color UiText = Color.FromArgb(15, 23, 42);         // ana metin
-        private static readonly Color UiTextSoft = Color.FromArgb(51, 65, 85);
-        private static readonly Color UiMuted = Color.FromArgb(100, 116, 139);     // etiket / ipucu
-        private static readonly Color UiAccent = Color.FromArgb(37, 99, 235);      // ana eylem / odak
-        private static readonly Color UiAccentHover = Color.FromArgb(29, 78, 216);
-        private static readonly Color UiAccentSoft = Color.FromArgb(239, 246, 255);
-        private static readonly Color UiTrack = Color.FromArgb(236, 239, 244);     // segment zemini
-        private static readonly Color UiSuccess = Color.FromArgb(4, 120, 87);
-
-        private const string UiFontName = "Segoe UI";
-        private const string UiFontSemi = "Segoe UI Semibold";
-        private const string UiIconFont = "Segoe MDL2 Assets";
-
-        private const int UiMargin = 20;      // pencere kenar boşluğu
-        private const int UiGap = 16;         // kartlar arası boşluk
-        private const int UiPad = 20;         // kart iç boşluğu
-        private const int UiCardW = 492;      // kart genişliği (iki sütun eşit)
-        private const int UiCardH = 248;      // kart yüksekliği (tüm kartlar eşit)
-        private const int UiColGap = 12;      // ızgara sütun boşluğu
-        private const int UiColW = 104;       // 4 sütunlu ızgarada bir sütun ((492 - 2*20 - 3*12) / 4)
-        private const int UiShellH = 32;      // girdi kutusu yüksekliği
-        private static readonly int[] UiRow = { 54, 116, 178 };   // satır başları (etiket), kutu = +20
-
-        private ToolTip uiTips;
-        private DrawerPanel logDrawer;
-        private ModernButton btnShowLog;
-        private Timer logDrawerTimer;
-        private bool logDrawerOpen;
-        private int baseClientW;              // günlük kapalıyken pencere iç genişliği
-        private const int LogDrawerW = 400;   // günlük açılınca pencereye eklenen genişlik
-
-        private static Font UiF(float size, bool semibold = false)
-        {
-            return new Font(semibold ? UiFontSemi : UiFontName, size, FontStyle.Regular);
-        }
-
-        private static bool UiHasIconFont()
-        {
-            try { using (FontFamily f = new FontFamily(UiIconFont)) return true; }
-            catch { return false; }
-        }
-        private static readonly bool UiIconsAvailable = UiHasIconFont();
-
-        private static GraphicsPath UiRound(RectangleF r, float radius)
-        {
-            GraphicsPath p = new GraphicsPath();
-            float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
-            if (d <= 0.5f) { p.AddRectangle(r); return p; }
-            p.AddArc(r.X, r.Y, d, d, 180, 90);
-            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
-            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
-            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
-            p.CloseFigure();
-            return p;
-        }
-
-        private static void UiChevronDown(Graphics g, float cx, float cy, Color c, float w = 8f)
-        {
-            using (Pen p = new Pen(c, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                g.DrawLines(p, new[] { new PointF(cx - w / 2f, cy - w / 4f), new PointF(cx, cy + w / 4f), new PointF(cx + w / 2f, cy - w / 4f) });
-        }
-
-        private static void UiChevronUp(Graphics g, float cx, float cy, Color c, float w = 8f)
-        {
-            using (Pen p = new Pen(c, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
-                g.DrawLines(p, new[] { new PointF(cx - w / 2f, cy + w / 4f), new PointF(cx, cy - w / 4f), new PointF(cx + w / 2f, cy + w / 4f) });
-        }
-
-        // ------------------------------------------
-        // KART: yuvarlak köşeli beyaz yüzey, başlığı kendisi çizer
-        // ------------------------------------------
-        // ==========================================
-        // TOPLU ÜRETİM ÖNİZLEME KONTROLLERİ
-        // ==========================================
+        private const double PreviewBedMm = 270.0;
 
         /// <summary>Tek klipsin 3D görünümü: yazılımla z-buffer çizim, sürükleyerek döndürme, tekerlekle yakınlaştırma.</summary>
         public class ClipViewer : Control
@@ -6821,135 +6929,127 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             }
         }
 
-        /// <summary>Tablanın üstten görünümü: klipsler renk çiftleriyle, prime tower ve tabla sınırı. Tıklanan klips seçilir.</summary>
-        public class PlateView : Control
+        public class DoubleBufferedPanel : Panel
         {
-            public const double BedMm = 270.0;
-            public const double ClipR = 8.0;
-            public double[] LX = new double[0], LY = new double[0];
-            public int[] PlateOf = new int[0];
-            public int Plate;
-            public int Selected = -1;
-            public Func<int, Color> DarkOf, LightOf;
-            public Func<int, bool> SeqOf;
-            public Func<int, string> LabelOf, TipOf;
-            public event Action<int> ClipClicked;
-            private int hover = -1;
-            private ToolTip tip = new ToolTip();
-
-            public PlateView()
+            public DoubleBufferedPanel()
             {
-                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
-                BackColor = Color.White;
-                Cursor = Cursors.Hand;
-            }
-
-            private RectangleF BedRect()
-            {
-                float s = Math.Min(Width, Height) - 2;
-                return new RectangleF((Width - s) / 2f, (Height - s) / 2f, s, s);
-            }
-            private PointF ToScreen(double x, double y)
-            {
-                RectangleF r = BedRect();
-                float k = r.Width / (float)BedMm;
-                return new PointF(r.X + (float)x * k, r.Bottom - (float)y * k);
-            }
-            private int HitTest(Point pt)
-            {
-                RectangleF r = BedRect();
-                float k = r.Width / (float)BedMm;
-                int best = -1; double bd = (ClipR * k + 2) * (ClipR * k + 2);
-                for (int i = 0; i < LX.Length; i++)
-                {
-                    if (PlateOf[i] != Plate) continue;
-                    PointF c = ToScreen(LX[i], LY[i]);
-                    double d = (c.X - pt.X) * (c.X - pt.X) + (c.Y - pt.Y) * (c.Y - pt.Y);
-                    if (d < bd) { bd = d; best = i; }
-                }
-                return best;
-            }
-
-            protected override void OnMouseClick(MouseEventArgs e)
-            {
-                base.OnMouseClick(e);
-                int i = HitTest(e.Location);
-                if (i >= 0 && ClipClicked != null) ClipClicked(i);
-            }
-            protected override void OnMouseMove(MouseEventArgs e)
-            {
-                base.OnMouseMove(e);
-                int i = HitTest(e.Location);
-                if (i == hover) return;
-                hover = i;
-                tip.SetToolTip(this, i < 0 ? "" : (TipOf != null ? TipOf(i) : (LabelOf != null ? LabelOf(i) : "")));
-                Invalidate();
-            }
-            protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = -1; Invalidate(); }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                Graphics g = e.Graphics;
-                g.Clear(BackColor);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                RectangleF r = BedRect();
-                float k = r.Width / (float)BedMm;
-                using (Brush bed = new SolidBrush(Color.FromArgb(226, 230, 236))) g.FillRectangle(bed, r);
-                using (Pen grid = new Pen(Color.FromArgb(208, 214, 223)))
-                    for (int mm = 30; mm < BedMm; mm += 30)
-                    {
-                        g.DrawLine(grid, r.X + mm * k, r.Y, r.X + mm * k, r.Bottom);
-                        g.DrawLine(grid, r.X, r.Bottom - mm * k, r.Right, r.Bottom - mm * k);
-                    }
-                using (Pen border = new Pen(Color.FromArgb(148, 163, 184), 1.5f)) g.DrawRectangle(border, r.X, r.Y, r.Width, r.Height);
-                // prime tower (yaklaşık 25-55 x 195-225 mm)
-                PointF pt0 = ToScreen(25, 225);
-                RectangleF tower = new RectangleF(pt0.X, pt0.Y, 30 * k, 30 * k);
-                using (Brush tb = new SolidBrush(Color.FromArgb(160, 170, 185))) g.FillRectangle(tb, tower);
-                using (Font tf = new Font("Segoe UI", 7f))
-                using (Brush tt = new SolidBrush(Color.White))
-                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                    g.DrawString("prime", tf, tt, tower, sf);
-
-                float cr = (float)ClipR * k;
-                using (Font lf = new Font("Segoe UI", Math.Max(6f, cr * 0.62f), FontStyle.Bold, GraphicsUnit.Pixel))
-                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                {
-                    for (int i = 0; i < LX.Length; i++)
-                    {
-                        if (PlateOf[i] != Plate) continue;
-                        PointF c = ToScreen(LX[i], LY[i]);
-                        RectangleF cr2 = new RectangleF(c.X - cr, c.Y - cr, 2 * cr, 2 * cr);
-                        Color dk = DarkOf != null ? DarkOf(i) : Color.Gray, lt = LightOf != null ? LightOf(i) : Color.White;
-                        bool seq = SeqOf != null && SeqOf(i);
-                        if (seq)
-                        {
-                            using (Brush b = new SolidBrush(dk)) g.FillEllipse(b, cr2);
-                            string lbl = LabelOf != null ? LabelOf(i) : "";
-                            if (lbl.Length <= 3)
-                                using (Brush b = new SolidBrush(lt)) g.DrawString(lbl, lf, b, cr2, sf);
-                        }
-                        else
-                        {
-                            using (Brush b = new SolidBrush(lt)) g.FillPie(b, cr2.X, cr2.Y, cr2.Width, cr2.Height, 180, 180);
-                            using (Brush b = new SolidBrush(dk)) g.FillPie(b, cr2.X, cr2.Y, cr2.Width, cr2.Height, 0, 180);
-                        }
-                        float hole = cr * 0.45f;
-                        using (Brush hb = new SolidBrush(Color.FromArgb(120, 226, 230, 236)))
-                            if (!seq) g.FillEllipse(hb, c.X - hole, c.Y - hole, 2 * hole, 2 * hole);
-                        Color edge = i == Selected ? Color.FromArgb(37, 99, 235) : (i == hover ? Color.FromArgb(71, 85, 105) : Color.FromArgb(100, 116, 139));
-                        using (Pen pe = new Pen(edge, i == Selected ? 2.6f : 1f)) g.DrawEllipse(pe, cr2);
-                    }
-                }
-            }
-
-            protected override void Dispose(bool disposing)
-            {
-                if (disposing) tip.Dispose();
-                base.Dispose(disposing);
+                this.DoubleBuffered = true;
+                this.SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+                this.UpdateStyles();
             }
         }
 
+        public MainForm()
+        {
+            InitializeComponent();
+            try
+            {
+                string icoPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "app.ico");
+                if (File.Exists(icoPath))
+                {
+                    this.Icon = new Icon(icoPath);
+                }
+                else
+                {
+                    Icon exeIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                    if (exeIcon != null) this.Icon = exeIcon;
+                }
+            }
+            catch { }
+        }
+
+
+
+        // ==========================================
+        // TASARIM SİSTEMİ (tek kaynak: renkler, yazı tipleri, ızgara)
+        // ==========================================
+        private static readonly Color UiBg = Color.FromArgb(243, 245, 249);        // pencere zemini
+        private static readonly Color UiCard = Color.White;                        // kart zemini
+        private static readonly Color UiBorder = Color.FromArgb(226, 230, 238);    // kart kenarı
+        private static readonly Color UiField = Color.FromArgb(214, 219, 228);     // girdi kenarı
+        private static readonly Color UiFieldHover = Color.FromArgb(180, 188, 202);
+        private static readonly Color UiText = Color.FromArgb(15, 23, 42);         // ana metin
+        private static readonly Color UiTextSoft = Color.FromArgb(51, 65, 85);
+        private static readonly Color UiMuted = Color.FromArgb(100, 116, 139);     // etiket / ipucu
+        private static readonly Color UiAccent = Color.FromArgb(37, 99, 235);      // ana eylem / odak
+        private static readonly Color UiAccentHover = Color.FromArgb(29, 78, 216);
+        private static readonly Color UiAccentSoft = Color.FromArgb(239, 246, 255);
+        private static readonly Color UiTrack = Color.FromArgb(236, 239, 244);     // segment zemini
+        private static readonly Color UiSuccess = Color.FromArgb(4, 120, 87);
+
+        private const string UiFontName = "Segoe UI";
+        private const string UiFontSemi = "Segoe UI Semibold";
+        private const string UiIconFont = "Segoe MDL2 Assets";
+
+        private const int UiMargin = 24;      // pencere kenar boşluğu
+        private const int UiGap = 20;         // kartlar arası boşluk
+        private const int UiPad = 24;         // kart iç boşluğu
+        private const int UiCardW = 570;      // kart genişliği (iki sütun eşit)
+        private const int UiCardH = 296;      // kart yüksekliği (tüm kartlar eşit)
+        private const int UiColGap = 14;      // ızgara sütun boşluğu
+        private const int UiColW = 120;       // 4 sütunlu ızgarada bir sütun ((570 - 2*24 - 3*14) / 4)
+        private const int UiShellH = 34;      // girdi kutusu yüksekliği
+        private static readonly int[] UiRow = { 56, 128, 200 };   // satır başları (etiket), kutu = +20
+
+        private ToolTip uiTips;
+        private DrawerPanel logDrawer;
+        private DrawerPanel basketDrawer;
+        private ModernButton btnShowLog;
+        private ModernButton btnAddToBasket;
+        private ModernButton btnOpenBasket;
+        private ListBox lstBasket;
+        private Label lblBasketSummary;
+        private List<BasketItem> basketItems = new List<BasketItem>();
+        private Timer logDrawerTimer;
+        private bool logDrawerOpen;
+        private bool basketDrawerOpen;
+        private bool isApplyingAutoGap;
+        private decimal? savedGapTop, savedGapBot, savedGapSeq;
+        private decimal? lastAutoGapTop, lastAutoGapBot, lastAutoGapSeq;
+        private int baseClientW;              // günlük kapalıyken pencere iç genişliği
+        private const int LogDrawerW = 400;   // günlük açılınca pencereye eklenen genişlik
+        private const int BasketDrawerW = 560; // sepet açılınca pencereye eklenen genişlik
+
+        private static Font UiF(float size, bool semibold = false)
+        {
+            return new Font(semibold ? UiFontSemi : UiFontName, size, FontStyle.Regular);
+        }
+
+        private static bool UiHasIconFont()
+        {
+            try { using (FontFamily f = new FontFamily(UiIconFont)) return true; }
+            catch { return false; }
+        }
+        private static readonly bool UiIconsAvailable = UiHasIconFont();
+
+        private static GraphicsPath UiRound(RectangleF r, float radius)
+        {
+            GraphicsPath p = new GraphicsPath();
+            float d = Math.Min(radius * 2f, Math.Min(r.Width, r.Height));
+            if (d <= 0.5f) { p.AddRectangle(r); return p; }
+            p.AddArc(r.X, r.Y, d, d, 180, 90);
+            p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            p.CloseFigure();
+            return p;
+        }
+
+        private static void UiChevronDown(Graphics g, float cx, float cy, Color c, float w = 8f)
+        {
+            using (Pen p = new Pen(c, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                g.DrawLines(p, new[] { new PointF(cx - w / 2f, cy - w / 4f), new PointF(cx, cy + w / 4f), new PointF(cx + w / 2f, cy - w / 4f) });
+        }
+
+        private static void UiChevronUp(Graphics g, float cx, float cy, Color c, float w = 8f)
+        {
+            using (Pen p = new Pen(c, 1.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+                g.DrawLines(p, new[] { new PointF(cx - w / 2f, cy + w / 4f), new PointF(cx, cy - w / 4f), new PointF(cx + w / 2f, cy + w / 4f) });
+        }
+
+        // ------------------------------------------
+        // KART: yuvarlak köşeli beyaz yüzey, başlığı kendisi çizer
+        // ------------------------------------------
         public class CardPanel : Panel
         {
             public CardPanel()
@@ -7051,12 +7151,6 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 if (inner is ComboBox)
                 {
                     inner.SetBounds(2, Math.Max(1, (Height - inner.Height) / 2), Width - 4, inner.Height);
-                    return;
-                }
-                TextBox tbm = inner as TextBox;
-                if (tbm != null && tbm.Multiline)
-                {
-                    inner.SetBounds(10, 8, Width - 20, Height - 16);
                     return;
                 }
                 int x = 11;
@@ -7202,8 +7296,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 if ((e.State & DrawItemState.ComboBoxEdit) == DrawItemState.ComboBoxEdit)
                 {
                     using (Brush b = new SolidBrush(UiCard)) g.FillRectangle(b, e.Bounds);
-                    TextRenderer.DrawText(g, text, Font, new Rectangle(e.Bounds.X + 7, e.Bounds.Y, e.Bounds.Width - 30, e.Bounds.Height), UiText,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    DrawAutoFitText(g, text, Font, new Rectangle(e.Bounds.X + 7, e.Bounds.Y, Math.Max(10, e.Bounds.Width - 28), e.Bounds.Height), UiText);
                     return;
                 }
                 bool sel = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
@@ -7229,13 +7322,31 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 }
             }
 
+            private static void DrawAutoFitText(Graphics g, string text, Font baseFont, Rectangle rect, Color color)
+            {
+                if (string.IsNullOrEmpty(text)) return;
+                TextFormatFlags mFlags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+                float sz = baseFont.Size;
+                Font fitFont = baseFont;
+                bool disposeFit = false;
+                while (sz > 6.5f && TextRenderer.MeasureText(g, text, fitFont, Size.Empty, mFlags).Width > rect.Width)
+                {
+                    if (disposeFit) fitFont.Dispose();
+                    sz -= 0.5f;
+                    fitFont = new Font(baseFont.FontFamily, sz, baseFont.Style);
+                    disposeFit = true;
+                }
+                TextRenderer.DrawText(g, text, fitFont, rect, color,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+                if (disposeFit) fitFont.Dispose();
+            }
+
             private void PaintClosed(Graphics g)
             {
                 g.Clear(UiCard);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 string text = SelectedIndex >= 0 ? GetItemText(SelectedItem) : Text;
-                TextRenderer.DrawText(g, text, Font, new Rectangle(8, 0, Width - 34, Height), Enabled ? UiText : UiMuted,
-                    TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                DrawAutoFitText(g, text, Font, new Rectangle(7, 0, Math.Max(10, Width - 28), Height), Enabled ? UiText : UiMuted);
                 if (DroppedDown) UiChevronUp(g, Width - 15, Height / 2f, UiAccent);
                 else UiChevronDown(g, Width - 15, Height / 2f + 0.5f, hover ? UiText : UiMuted);
             }
@@ -7260,7 +7371,27 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             protected override void OnMouseEnter(EventArgs e) { hover = true; Invalidate(); base.OnMouseEnter(e); }
             protected override void OnMouseLeave(EventArgs e) { hover = false; Invalidate(); base.OnMouseLeave(e); }
             protected override void OnSelectedIndexChanged(EventArgs e) { Invalidate(); base.OnSelectedIndexChanged(e); }
-            protected override void OnDropDown(EventArgs e) { committedIndex = SelectedIndex; Invalidate(); base.OnDropDown(e); }
+            protected override void OnDropDown(EventArgs e)
+            {
+                committedIndex = SelectedIndex;
+                try
+                {
+                    int maxW = Width;
+                    using (Graphics g = CreateGraphics())
+                    {
+                        for (int i = 0; i < Items.Count; i++)
+                        {
+                            string t = GetItemText(Items[i]);
+                            int w = TextRenderer.MeasureText(g, t, ItemFont(t), Size.Empty, TextFormatFlags.NoPrefix).Width + 44;
+                            if (w > maxW) maxW = w;
+                        }
+                    }
+                    if (DropDownWidth < maxW) DropDownWidth = Math.Min(420, maxW);
+                }
+                catch { }
+                Invalidate();
+                base.OnDropDown(e);
+            }
             protected override void OnDropDownClosed(EventArgs e) { Invalidate(); if (Parent != null) Parent.Invalidate(); base.OnDropDownClosed(e); }
             protected override void OnGotFocus(EventArgs e) { Invalidate(); base.OnGotFocus(e); }
             protected override void OnLostFocus(EventArgs e) { Invalidate(); base.OnLostFocus(e); }
@@ -7275,7 +7406,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         {
             public ButtonKind Kind = ButtonKind.Secondary;
             public string Icon = "";
-            public int GroupSide;   // 0: tek düğme, 1: grubun sol parçası, 2: grubun sağ parçası
+            public bool IsFourColorBadge = false;
             private bool active;
             private bool hover, pressed;
 
@@ -7317,9 +7448,19 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                         font = UiF(Font.Size, true); disposeFont = true;
                         break;
                     case ButtonKind.Secondary:
-                        fill = pressed ? UiTrack : (hover ? Color.FromArgb(248, 250, 252) : UiCard);
-                        border = hover ? UiFieldHover : UiField;
-                        fg = Enabled ? UiTextSoft : UiMuted;
+                        if (active)
+                        {
+                            fill = pressed ? Color.FromArgb(30, 64, 175) : (hover ? UiAccentHover : UiAccent);
+                            border = fill;
+                            fg = Color.White;
+                            font = UiF(Font.Size, true); disposeFont = true;
+                        }
+                        else
+                        {
+                            fill = pressed ? UiTrack : (hover ? Color.FromArgb(248, 250, 252) : UiCard);
+                            border = hover ? UiFieldHover : UiField;
+                            fg = Enabled ? UiTextSoft : UiMuted;
+                        }
                         break;
                     case ButtonKind.Ghost:
                         fill = pressed ? Color.FromArgb(226, 232, 240) : (hover ? UiTrack : Color.Empty);
@@ -7333,8 +7474,42 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 }
 
                 RectangleF r = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
-                if (GroupSide == 1) r.Width += 16f;
-                else if (GroupSide == 2) { r.X -= 16f; r.Width += 16f; }
+                if (IsFourColorBadge)
+                {
+                    Color bFill = pressed ? Color.FromArgb(224, 231, 255) : (hover ? Color.FromArgb(238, 242, 255) : Color.FromArgb(248, 250, 252));
+                    Color bBorder = hover ? Color.FromArgb(79, 70, 229) : Color.FromArgb(99, 102, 241);
+                    Color bFg = Color.FromArgb(30, 41, 59);
+                    using (GraphicsPath bp = UiRound(new RectangleF(1f, 1f, Width - 2.5f, Height - 2.5f), 8f))
+                    {
+                        using (Brush b = new SolidBrush(bFill)) g.FillPath(b, bp);
+                        using (Pen pen = new Pen(bBorder, 1.8f)) g.DrawPath(pen, bp);
+                    }
+                    Color[] dots = new Color[]
+                    {
+                        Color.FromArgb(250, 204, 21),
+                        Color.FromArgb(220, 38, 38),
+                        Color.FromArgb(37, 99, 235),
+                        Color.FromArgb(22, 163, 74)
+                    };
+                    int dotSz = 7, dotGap = 2;
+                    int dotStartX = 8;
+                    int dotY = (Height - dotSz) / 2;
+                    for (int di = 0; di < dots.Length; di++)
+                    {
+                        int dx = dotStartX + di * (dotSz + dotGap);
+                        using (Brush db = new SolidBrush(dots[di])) g.FillEllipse(db, dx, dotY, dotSz, dotSz);
+                        using (Pen dp = new Pen(Color.FromArgb(60, 15, 23, 42), 0.8f)) g.DrawEllipse(dp, dx, dotY, dotSz, dotSz);
+                    }
+                    int dotsEnd = dotStartX + dots.Length * dotSz + (dots.Length - 1) * dotGap + 4;
+                    using (Font bf = UiF(Font.Size, true))
+                    {
+                        TextFormatFlags bFlags = TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+                        Size bts = TextRenderer.MeasureText(g, Text, bf, Size.Empty, bFlags);
+                        int bx = dotsEnd + Math.Max(0, (Width - dotsEnd - bts.Width - 6) / 2);
+                        TextRenderer.DrawText(g, Text, bf, new Point(bx, (Height - bts.Height) / 2), bFg, bFlags);
+                    }
+                    return;
+                }
                 if (Kind == ButtonKind.Segment && active)
                 {
                     using (GraphicsPath sp = UiRound(new RectangleF(r.X, r.Y + 1f, r.Width, r.Height), radius))
@@ -7399,9 +7574,13 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 if (Caption.Length > 0)
                 {
                     bool light = (BackColor.R * 0.299 + BackColor.G * 0.587 + BackColor.B * 0.114) > 150;
-                    using (Font f = UiF(7f, true))
-                        TextRenderer.DrawText(g, Caption, f, Rectangle.Round(inner), light ? UiText : Color.White,
-                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    using (Font f = UiF(7.5f, true))
+                    using (Brush tb = new SolidBrush(light ? UiText : Color.White))
+                    using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoClip })
+                    {
+                        g.DrawString(Caption, f, tb, new RectangleF(inner.X + 0.4f, inner.Y + 0.6f, inner.Width, inner.Height), sf);
+                    }
                 }
             }
         }
@@ -7645,681 +7824,75 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             return b;
         }
 
-        // ==========================================
-        // TOPLU ÜRETİM (çoklu isim x koyu-açık renk çiftleri x adet, tek 3MF)
-        // ==========================================
-        private Color[] batchFilColors;
-        private bool[] batchFilDark;
-        private Dictionary<string, int> batchQty = new Dictionary<string, int>();
-        private string batchNamesText;
-        private int batchPerPlate = 40;
-
-        private static readonly string[] BatchFilNames = { "F1", "F2", "F3", "F4" };
-
-        private void ShowBatchDialog()
-        {
-            if (batchFilColors == null)
-            {
-                batchFilColors = new Color[] { Color.FromArgb(0x1A, 0x4F, 0xD8), Color.White, Color.FromArgb(0xD8, 0x00, 0x00), Color.FromArgb(0xFF, 0xE6, 0x00) };
-                batchFilDark = new bool[] { true, false, true, false };
-            }
-            if (string.IsNullOrEmpty(batchNamesText))
-            {
-                string t = txtTopText != null ? txtTopText.Text.Trim() : "";
-                string b = txtBotText != null ? txtBotText.Text.Trim() : "";
-                batchNamesText = (t.Length > 0 || b.Length > 0) ? t + " | " + b : "";
-            }
-
-            const int leftW = 660, dlgW = 1080, cardW = leftW - 2 * UiMargin;
-            Form dlg = new Form
-            {
-                Text = "Toplu Üretim",
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                ShowInTaskbar = false,
-                StartPosition = FormStartPosition.CenterParent,
-                BackColor = UiBg,
-                Font = UiF(9f),
-                ClientSize = new Size(dlgW, 700),
-                KeyPreview = true
-            };
-            dlg.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) dlg.Close(); };
-
-            // --- İsimler ---
-            CardPanel cNames = new CardPanel { Text = "İsimler", Location = new Point(UiMargin, UiMargin), Size = new Size(cardW, 214) };
-            dlg.Controls.Add(cNames);
-            Label hint = UiLabel(cNames, "Her satır bir klips:   EMRAH ÇELİK | 0506 938 19 49   ·   01-10   ·   DİŞİ", UiPad, 46, cardW - 2 * UiPad - 150);
-            ModernButton bHelp = UiButton(cNames, "Nasıl yazılır?", "", ButtonKind.Secondary, cardW - UiPad - 140, 12, 140, 32);
-            TextBox txtNames = new TextBox
-            {
-                Multiline = true,
-                ScrollBars = ScrollBars.Vertical,
-                AcceptsReturn = true,
-                WordWrap = false,
-                BorderStyle = BorderStyle.None,
-                Font = UiF(10f),
-                ForeColor = UiText,
-                BackColor = UiCard,
-                Text = (batchNamesText ?? "").Replace("\r\n", "\n").Replace("\n", "\r\n")
-            };
-            InputShell shNames = UiShell(cNames, txtNames, "", UiPad, 72, cardW - 2 * UiPad, 104);
-            bHelp.Click += (s, e) => ShowBatchHelp(dlg, txtNames);
-            Label lblNameInfo = UiLabel(cNames, "", UiPad, 184, cardW - 2 * UiPad);
-            lblNameInfo.Text = "Yazı ayarları ana pencereden alınır: isimler İsimli Klips, numaralar Sıralı Klips ayarlarıyla.";
-
-            // --- Filamentler ve renk çiftleri ---
-            CardPanel cCol = new CardPanel { Text = "Filamentler ve renk çiftleri", Location = new Point(UiMargin, cNames.Bottom + UiGap), Size = new Size(cardW, 346) };
-            dlg.Controls.Add(cCol);
-            UiLabel(cCol, "Makinedeki filamentler", UiPad, 50, 200);
-            Label lblRule = UiLabel(cCol, "İsimli: koyu = alt gövde + üst yazı, açık = üst gövde + alt yazı.\nSıralı: koyu = gövde, açık = numara. Adet her isim/numara içindir.", 244, 46, cardW - 244 - UiPad);
-            lblRule.Height = 36;
-            lblRule.AutoEllipsis = false;
-
-            SwatchButton[] sw = new SwatchButton[4];
-            Label[] hexL = new Label[4];
-            CheckBox[] darkT = new CheckBox[4];
-            Panel pairs = new Panel { Location = new Point(244, 92), Size = new Size(cardW - 244 - UiPad, 236), AutoScroll = true, BackColor = UiCard };
-            cCol.Controls.Add(pairs);
-
-            Label lblTotal = new Label { AutoSize = false, Font = UiF(9.5f, true), ForeColor = UiText, BackColor = UiBg, UseMnemonic = false };
-            Action refreshTotal = null;
-            Action rebuildPairs = null;
-
-            for (int i = 0; i < 4; i++)
-            {
-                int fi = i;
-                int y = 76 + i * 60;
-                sw[i] = UiSwatch(cCol, UiPad, y, batchFilColors[i], BatchFilNames[i], (s, e) =>
-                {
-                    using (ColorDialog cd = new ColorDialog { Color = batchFilColors[fi], FullOpen = true })
-                    {
-                        if (cd.ShowDialog(dlg) != DialogResult.OK) return;
-                        batchFilColors[fi] = cd.Color;
-                        sw[fi].BackColor = cd.Color;
-                        hexL[fi].Text = ColorToHex(cd.Color);
-                        rebuildPairs();
-                    }
-                }, BatchFilNames[i] + " rengi (tıklayıp değiştirin)");
-                hexL[i] = new Label { Text = ColorToHex(batchFilColors[i]), Location = new Point(UiPad + 40, y + 8), Size = new Size(70, 18), Font = UiF(8.75f), ForeColor = UiTextSoft, BackColor = UiCard };
-                cCol.Controls.Add(hexL[i]);
-                ToggleSwitch tg = new ToggleSwitch { Text = "Koyu", Checked = batchFilDark[i] };
-                darkT[i] = tg;
-                cCol.Controls.Add(tg);
-                tg.Size = new Size(tg.PreferredW, 24);
-                tg.Location = new Point(UiPad + 112, y + 4);
-                tg.CheckedChanged += (s, e) => { batchFilDark[fi] = darkT[fi].Checked; rebuildPairs(); };
-            }
-
-            List<int[]> pairKeys = new List<int[]>();
-            List<NumericUpDown> pairNums = new List<NumericUpDown>();
-            rebuildPairs = () =>
-            {
-                pairs.SuspendLayout();
-                List<Control> old = new List<Control>();
-                foreach (Control c in pairs.Controls) old.Add(c);
-                foreach (Control c in old) { pairs.Controls.Remove(c); c.Dispose(); }
-                pairKeys.Clear(); pairNums.Clear();
-                int row = 0;
-                for (int d = 0; d < 4; d++)
-                {
-                    if (!batchFilDark[d]) continue;
-                    for (int l = 0; l < 4; l++)
-                    {
-                        if (batchFilDark[l] || l == d) continue;
-                        string key = (d + 1) + "-" + (l + 1);
-                        int q; if (!batchQty.TryGetValue(key, out q)) q = 0;
-                        int y = row * 46;
-                        Color dc = batchFilColors[d], lc = batchFilColors[l];
-                        Panel chip = new Panel { Location = new Point(0, y + 4), Size = new Size(48, 28), BackColor = UiCard };
-                        chip.Paint += (s, e) =>
-                        {
-                            Graphics g = e.Graphics;
-                            g.SmoothingMode = SmoothingMode.AntiAlias;
-                            RectangleF r = new RectangleF(1, 1, 45, 25);
-                            using (GraphicsPath p = UiRound(r, 6f))
-                            {
-                                g.SetClip(p);
-                                using (Brush top = new SolidBrush(lc)) g.FillRectangle(top, 0, 0, 48, 14);
-                                using (Brush bot = new SolidBrush(dc)) g.FillRectangle(bot, 0, 14, 48, 14);
-                                g.ResetClip();
-                                using (Pen pen = new Pen(UiField)) g.DrawPath(pen, p);
-                            }
-                        };
-                        pairs.Controls.Add(chip);
-                        Label lbl = new Label
-                        {
-                            Text = string.Format("{0} koyu  +  {1} açık", BatchFilNames[d], BatchFilNames[l]),
-                            Location = new Point(58, y + 10), Size = new Size(160, 18), Font = UiF(9f), ForeColor = UiText, BackColor = UiCard
-                        };
-                        pairs.Controls.Add(lbl);
-                        NumericUpDown n = new NumericUpDown { Minimum = 0, Maximum = 500, Value = q, DecimalPlaces = 0, Increment = 1, BorderStyle = BorderStyle.None, Font = UiF(9.5f), ForeColor = UiText, BackColor = UiCard };
-                        if (n.Controls.Count > 0) n.Controls[0].Visible = false;
-                        UiShell(pairs, n, "adet", pairs.ClientSize.Width - 150, y, 128);
-                        string k2 = key;
-                        n.ValueChanged += (s, e) => { batchQty[k2] = (int)n.Value; refreshTotal(); };
-                        pairKeys.Add(new[] { d + 1, l + 1 });
-                        pairNums.Add(n);
-                        row++;
-                    }
-                }
-                if (row == 0)
-                {
-                    pairs.Controls.Add(new Label { Text = "En az bir koyu ve bir açık filament seçin.", Location = new Point(0, 8), AutoSize = true, Font = UiF(9f), ForeColor = UiMuted, BackColor = UiCard });
-                }
-                pairs.ResumeLayout();
-                refreshTotal();
-            };
-
-            // --- Alt satır ---
-            int by = cCol.Bottom + UiGap;
-            Label lblPer = new Label { Text = "Tabla başına en fazla", Location = new Point(UiMargin, by + 8), AutoSize = true, Font = UiF(8.75f), ForeColor = UiMuted, BackColor = UiBg };
-            dlg.Controls.Add(lblPer);
-            Panel perHost = new Panel { Location = new Point(UiMargin + 132, by), Size = new Size(118, UiShellH), BackColor = UiBg };
-            dlg.Controls.Add(perHost);
-            NumericUpDown numPer = new NumericUpDown { Minimum = 1, Maximum = 50, Value = Math.Max(1, Math.Min(50, batchPerPlate)), BorderStyle = BorderStyle.None, Font = UiF(9.5f), ForeColor = UiText, BackColor = UiCard };
-            if (numPer.Controls.Count > 0) numPer.Controls[0].Visible = false;
-            UiShell(perHost, numPer, "klips", 0, 0, 118);
-            uiTips.SetToolTip(numPer, "Bir tablaya yerleştirilecek en fazla klips. Fazlası sonraki tablalara geçer.");
-            lblTotal.Location = new Point(UiPad, 316);
-            lblTotal.Size = new Size(220, 20);
-            lblTotal.BackColor = UiCard;
-            cCol.Controls.Add(lblTotal);
-
-            Func<List<string[]>> parseNames = () =>
-            {
-                List<string[]> res = new List<string[]>();
-                foreach (string raw in txtNames.Text.Replace("\r", "").Split('\n'))
-                {
-                    string line = raw.Trim();
-                    if (line.Length == 0) continue;
-                    int bar = line.IndexOf('|');
-                    if (bar < 0)
-                    {
-                        // Sıralı numara: "01-10" aralığı ya da tek yazı (DİŞİ, ERKEK, 07 ...)
-                        System.Text.RegularExpressions.Match rm = System.Text.RegularExpressions.Regex.Match(line, @"^(\d{1,3})\s*-\s*(\d{1,3})$");
-                        int ra, rb;
-                        if (rm.Success && int.TryParse(rm.Groups[1].Value, out ra) && int.TryParse(rm.Groups[2].Value, out rb) && rb >= ra && rb - ra < 500)
-                        {
-                            foreach (string lbl in BuildLabels(ra, rb, false)) res.Add(new[] { lbl });
-                            continue;
-                        }
-                        res.Add(new[] { line });
-                        continue;
-                    }
-                    string top = bar >= 0 ? line.Substring(0, bar).Trim() : line;
-                    string bot = bar >= 0 ? line.Substring(bar + 1).Trim() : "";
-                    res.Add(new[] { top, bot });
-                }
-                return res;
-            };
-            // --- Önizleme: tabla (üstten) + seçili klips 3D ---
-            int pvX = leftW - UiMargin + UiGap;
-            CardPanel cPrev = new CardPanel { Text = "Önizleme", Location = new Point(pvX, UiMargin), Size = new Size(dlgW - UiMargin - pvX, by + 38 - UiMargin) };
-            dlg.Controls.Add(cPrev);
-            int pvIn = cPrev.Width - 2 * UiPad;
-            ModernButton bPrevPlate = UiButton(cPrev, "‹", "", ButtonKind.Secondary, cPrev.Width - UiPad - 32 - 96 - 32, 12, 32, 30);
-            Label lblPlate = new Label { Text = "", Location = new Point(cPrev.Width - UiPad - 32 - 96, 18), Size = new Size(96, 20), TextAlign = ContentAlignment.MiddleCenter, Font = UiF(9f, true), ForeColor = UiText, BackColor = UiCard };
-            cPrev.Controls.Add(lblPlate);
-            ModernButton bNextPlate = UiButton(cPrev, "›", "", ButtonKind.Secondary, cPrev.Width - UiPad - 32, 12, 32, 30);
-            PlateView plate = new PlateView { Location = new Point(UiPad, 50), Size = new Size(pvIn, 290) };
-            cPrev.Controls.Add(plate);
-            Label lblSel = new Label { Text = "", Location = new Point(UiPad, plate.Bottom + 8), Size = new Size(pvIn, 20), Font = UiF(9f), ForeColor = UiTextSoft, BackColor = UiCard, UseMnemonic = false, AutoEllipsis = true };
-            cPrev.Controls.Add(lblSel);
-            ClipViewer viewer = new ClipViewer { Location = new Point(UiPad, lblSel.Bottom + 6), Size = new Size(pvIn, cPrev.Height - lblSel.Bottom - 6 - UiPad) };
-            cPrev.Controls.Add(viewer);
-            uiTips.SetToolTip(plate, "Bir klipse tıklayın: aşağıda 3D görünür.");
-
-            string pvTpl = BatchTemplatePath();
-            PigeonRingGenerator.BatchTextSettings pvSet = ReadBatchTextSettings();
-            bool pvSoftG = chkSoftG != null && chkSoftG.Checked;
-            List<string[]> pvNames = new List<string[]>();
-            List<int[]> pvCombos = new List<int[]>();
-            List<int[]> pvInst = new List<int[]>();
-            int pvSel = 0, pvGen = 0, pvPlates = 0;
-            string pvKey = null;
-            System.Windows.Forms.Timer pvTimer = new System.Windows.Forms.Timer { Interval = 350 };
-            dlg.FormClosed += (s, e) => { pvTimer.Stop(); pvTimer.Dispose(); pvGen++; };
-
-            Func<List<int[]>> currentCombos = () =>
-            {
-                List<int[]> cl = new List<int[]>();
-                for (int k = 0; k < pairKeys.Count; k++)
-                    if (pairNums[k].Value > 0) cl.Add(new[] { pairKeys[k][0], pairKeys[k][1], (int)pairNums[k].Value });
-                return cl;
-            };
-            Func<int, string> clipText = i =>
-            {
-                string[] nm = pvNames[pvInst[i][0]];
-                return IsSeqEntry(nm) ? nm[0] : nm[0] + " / " + nm[1];
-            };
-            plate.DarkOf = i => batchFilColors[pvCombos[pvInst[i][1]][0] - 1];
-            plate.LightOf = i => batchFilColors[pvCombos[pvInst[i][1]][1] - 1];
-            plate.SeqOf = i => IsSeqEntry(pvNames[pvInst[i][0]]);
-            plate.LabelOf = i => pvNames[pvInst[i][0]][0];
-            plate.TipOf = i => string.Format("{0}. klips: {1}  (F{2} koyu + F{3} açık)", i + 1, clipText(i), pvCombos[pvInst[i][1]][0], pvCombos[pvInst[i][1]][1]);
-
-            Action updatePlateLabel = () =>
-            {
-                lblPlate.Text = pvPlates > 0 ? string.Format("Tabla {0} / {1}", plate.Plate + 1, pvPlates) : "Tabla yok";
-                bPrevPlate.Enabled = plate.Plate > 0;
-                bNextPlate.Enabled = plate.Plate < pvPlates - 1;
-                plate.Invalidate();
-            };
-            Action loadClip = () =>
-            {
-                if (pvSel < 0 || pvSel >= pvInst.Count)
-                {
-                    pvKey = null; pvGen++;
-                    lblSel.Text = "";
-                    viewer.Mesh = null;
-                    viewer.Status = "Önizleme için isim yazın ve bir renk çiftine adet girin.";
-                    return;
-                }
-                int[] inst = pvInst[pvSel];
-                string[] raw = pvNames[inst[0]];
-                int[] cb = pvCombos[inst[1]];
-                lblSel.Text = string.Format("{0}. klips: {1}  ·  F{2} koyu + F{3} açık", pvSel + 1, clipText(pvSel), cb[0], cb[1]);
-                string[] entry = IsSeqEntry(raw) ? new[] { raw[0] } : new[] { ProcessTextWithSoftG(raw[0], pvSoftG), ProcessTextWithSoftG(raw[1], pvSoftG) };
-                if (entry[0].Length == 0 || (entry.Length > 1 && entry[1].Length == 0))
-                {
-                    pvKey = null; pvGen++; viewer.Mesh = null; viewer.Status = "Bu satırda üst veya alt yazı eksik.";
-                    return;
-                }
-                Color dk = batchFilColors[cb[0] - 1], lt = batchFilColors[cb[1] - 1];
-                string key = string.Join("|", entry) + "#" + dk.ToArgb() + "#" + lt.ToArgb();
-                if (key == pvKey) return;
-                pvKey = key;
-                int gen = ++pvGen;
-                viewer.Status = "3D model hazırlanıyor...";
-                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
-                {
-                    PigeonRingGenerator.PreviewMesh m = null;
-                    string err = null;
-                    try { m = BuildClipPreview(pvTpl, entry, dk, lt, pvSet); }
-                    catch (Exception ex) { err = ex.Message; }
-                    try
-                    {
-                        dlg.BeginInvoke(new Action(() =>
-                        {
-                            if (gen != pvGen || dlg.IsDisposed) return;
-                            viewer.Status = err != null ? "Önizleme hatası: " + err : "";
-                            viewer.Mesh = m;
-                        }));
-                    }
-                    catch { }
-                });
-            };
-            Action refreshPreview = () =>
-            {
-                pvNames = parseNames();
-                pvCombos = currentCombos();
-                pvInst = BuildBatchInstances(pvNames.Count, pvCombos);
-                double[] lx, ly; int[] po;
-                ComputeBatchLayout(pvInst.Count, (int)numPer.Value, out lx, out ly, out po);
-                plate.LX = lx; plate.LY = ly; plate.PlateOf = po;
-                pvPlates = po.Length > 0 ? po[po.Length - 1] + 1 : 0;
-                if (pvSel >= pvInst.Count) pvSel = pvInst.Count - 1;
-                if (pvSel < 0 && pvInst.Count > 0) pvSel = 0;
-                if (plate.Plate >= pvPlates) plate.Plate = Math.Max(0, pvPlates - 1);
-                plate.Selected = pvSel;
-                updatePlateLabel();
-                loadClip();
-            };
-            pvTimer.Tick += (s, e) => { pvTimer.Stop(); refreshPreview(); };
-            plate.ClipClicked += i => { pvSel = i; plate.Selected = i; plate.Invalidate(); loadClip(); };
-            bPrevPlate.Click += (s, e) => { if (plate.Plate > 0) { plate.Plate--; updatePlateLabel(); } };
-            bNextPlate.Click += (s, e) => { if (plate.Plate < pvPlates - 1) { plate.Plate++; updatePlateLabel(); } };
-
-            refreshTotal = () =>
-            {
-                int nNames = parseNames().Count;
-                int per = 0;
-                foreach (var n in pairNums) per += (int)n.Value;
-                int total = nNames * per;
-                int plates = total > 0 ? (total + (int)numPer.Value - 1) / (int)numPer.Value : 0;
-                lblTotal.Text = string.Format("Toplam {0} klips  ·  {1} tabla", total, plates);
-                pvTimer.Stop();
-                pvTimer.Start();
-            };
-            txtNames.TextChanged += (s, e) => refreshTotal();
-            numPer.ValueChanged += (s, e) => refreshTotal();
-
-            ModernButton bCancel = UiButton(dlg, "İptal", "", ButtonKind.Secondary, leftW - UiMargin - 200 - 8 - 96, by - 6, 96, 44);
-            ModernButton bGo = UiButton(dlg, "Toplu 3MF Oluştur", "", ButtonKind.Primary, leftW - UiMargin - 200, by - 6, 200, 44);
-            bGo.Font = UiF(10f, true);
-            bCancel.Click += (s, e) => dlg.Close();
-
-            List<string[]> chosenNames = null;
-            List<int[]> chosenCombos = null;
-            bGo.Click += (s, e) =>
-            {
-                List<string[]> nl = parseNames();
-                foreach (var nm in nl)
-                {
-                    if (nm.Length >= 2 && (nm[0].Length == 0 || nm[1].Length == 0))
-                    {
-                        MessageBox.Show(dlg, "İsimli satırda üst ve alt yazı '|' ile ayrılmış olmalı:\n\n" + nm[0] + " | " + nm[1], "Eksik yazı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                        return;
-                    }
-                }
-                List<int[]> cl = new List<int[]>();
-                for (int k = 0; k < pairKeys.Count; k++)
-                    if (pairNums[k].Value > 0) cl.Add(new[] { pairKeys[k][0], pairKeys[k][1], (int)pairNums[k].Value });
-                if (nl.Count == 0 || cl.Count == 0)
-                {
-                    MessageBox.Show(dlg, "En az bir isim satırı ve adedi 0'dan büyük bir renk çifti gerekli.", "Eksik bilgi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                    return;
-                }
-                chosenNames = nl;
-                chosenCombos = cl;
-                dlg.DialogResult = DialogResult.OK;
-                dlg.Close();
-            };
-
-            dlg.ClientSize = new Size(dlgW, by + 44 + UiMargin);
-            rebuildPairs();
-            DialogResult dr = dlg.ShowDialog(this);
-            batchNamesText = txtNames.Text;
-            batchPerPlate = (int)numPer.Value;
-            dlg.Dispose();
-            if (dr == DialogResult.OK && chosenNames != null) RunBatchGeneration(chosenNames, chosenCombos);
-        }
-
-        private string BatchTemplatePath()
-        {
-            string bakPath = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
-            if (currentMode == GeneratorMode.IsimliKlips && txtBakPath != null && File.Exists(txtBakPath.Text.Trim())) bakPath = txtBakPath.Text.Trim();
-            return bakPath;
-        }
-
-        private PigeonRingGenerator.BatchTextSettings ReadBatchTextSettings()
-        {
-            PigeonRingGenerator.BatchTextSettings t = new PigeonRingGenerator.BatchTextSettings();
-            t.FontTop = cmbFontTop.SelectedItem != null ? cmbFontTop.SelectedItem.ToString() : "Trebuchet MS";
-            t.FontBot = cmbFontBot.SelectedItem != null ? cmbFontBot.SelectedItem.ToString() : "Trebuchet MS";
-            t.FontSeq = cmbSeqFont != null && cmbSeqFont.SelectedItem != null ? cmbSeqFont.SelectedItem.ToString() : t.FontTop;
-            t.HTop = (double)numTextHeightTop.Value; t.HBot = (double)numTextHeightBot.Value; t.HSeq = Math.Min(9.0, (double)numSeqHeight.Value);
-            t.GTop = (double)numCharGapTop.Value; t.GBot = (double)numCharGapBot.Value; t.GSeq = (double)numSeqGap.Value;
-            t.WTop = (double)numWidthScaleTop.Value; t.WBot = (double)numWidthScaleBot.Value; t.WSeq = (double)numSeqWidth.Value;
-            t.STop = numStretchTop != null ? (double)numStretchTop.Value : 100.0;
-            t.SBot = numStretchBot != null ? (double)numStretchBot.Value : 100.0;
-            t.SSeq = (double)numSeqStretch.Value;
-            t.Emboss = (double)numEmboss.Value;
-            t.Embed = (double)numEmbed.Value;
-            t.TurkishFix = chkSoftG != null && chkSoftG.Checked;
-            t.AutoSpread = chkAutoSpread != null && chkAutoSpread.Checked;
-            if (numChamfer != null) PigeonRingGenerator.DefaultOverhangChamferDeg = (double)numChamfer.Value;
-            return t;
-        }
-
-        // Toplu Üretim: isim kutusunun nasıl yazılacağını örnekle anlatan pencere
-        private void ShowBatchHelp(Form owner, TextBox target)
-        {
-            string[] exLines = { "EMRAH ÇELİK | 0506 938 19 49", "01-05", "DİŞİ" };
-            string example = string.Join("\r\n", exLines);
-            Color dark = Color.FromArgb(0x1A, 0x4F, 0xD8), light = Color.White;
-            const int w = 640;
-            Form h = new Form
-            {
-                Text = "Toplu Üretim: nasıl yazılır?",
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                ShowInTaskbar = false,
-                StartPosition = FormStartPosition.CenterParent,
-                BackColor = UiBg,
-                Font = UiF(9f),
-                KeyPreview = true
-            };
-            h.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) h.Close(); };
-            int cardW = w - 2 * UiMargin;
-
-            // 1. Kutuya yazılan
-            CardPanel c1 = new CardPanel { Text = "1. Kutuya şunu yazarsanız", Location = new Point(UiMargin, UiMargin), Size = new Size(cardW, 150) };
-            h.Controls.Add(c1);
-            Panel box = new Panel { Location = new Point(UiPad, 48), Size = new Size(cardW - 2 * UiPad, 88), BackColor = UiCard };
-            box.Paint += (s, e) =>
-            {
-                Graphics g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                using (GraphicsPath p = UiRound(new RectangleF(0.5f, 0.5f, box.Width - 2, box.Height - 2), 8f))
-                using (Pen pen = new Pen(UiField)) g.DrawPath(pen, p);
-                using (Font mono = new Font("Consolas", 11f, FontStyle.Bold))
-                using (Font f2 = UiF(8.5f))
-                using (Brush tb = new SolidBrush(UiText))
-                using (Brush nb = new SolidBrush(UiMuted))
-                using (Brush cb = new SolidBrush(UiAccent))
-                {
-                    string[] notes = { "← İsimli klips: üst yazı | alt yazı", "← 01'den 05'e numaralar", "← tek yazı" };
-                    for (int i = 0; i < exLines.Length; i++)
-                    {
-                        float y = 10 + i * 24;
-                        g.DrawString((i + 1).ToString(), f2, nb, 10, y + 2);
-                        g.DrawString(exLines[i], mono, tb, 30, y);
-                        g.DrawString(notes[i], f2, cb, 340, y + 2);
-                    }
-                }
-            };
-            c1.Controls.Add(box);
-
-            // 2. Çıkan klipsler
-            CardPanel c2 = new CardPanel { Text = "2. Şu klipsler basılır", Location = new Point(UiMargin, c1.Bottom + UiGap), Size = new Size(cardW, 250) };
-            h.Controls.Add(c2);
-            Panel clips = new Panel { Location = new Point(UiPad, 46), Size = new Size(cardW - 2 * UiPad, 192), BackColor = UiCard };
-            clips.Paint += (s, e) =>
-            {
-                Graphics g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-                using (Font cap = UiF(8.5f))
-                using (Brush capB = new SolidBrush(UiMuted))
-                {
-                    // Satır 1: isimli klips (üst yarı açık + koyu yazı, alt yarı koyu + açık yazı)
-                    DrawHelpClip(g, new RectangleF(0, 4, 230, 52), dark, light, "EMRAH ÇELİK", "0506 938 19 49");
-                    g.DrawString("1. satırdan: 1 isimli klips", cap, capB, 244, 22);
-                    // Satır 2: numaralar
-                    for (int i = 0; i < 5; i++)
-                        DrawHelpClip(g, new RectangleF(i * 62, 72, 54, 52), dark, light, (i + 1).ToString("D2"), null);
-                    g.DrawString("2. satırdan: 5 numara klipsi", cap, capB, 320, 90);
-                    // Satır 3
-                    DrawHelpClip(g, new RectangleF(0, 140, 84, 52), dark, light, "DİŞİ", null);
-                    g.DrawString("3. satırdan: 1 klips", cap, capB, 98, 158);
-                }
-                using (Font big = UiF(10f, true))
-                using (Brush tb = new SolidBrush(UiText))
-                    g.DrawString("= 7 farklı klips", big, tb, 400, 158);
-            };
-            c2.Controls.Add(clips);
-
-            // 3. Adet
-            CardPanel c3 = new CardPanel { Text = "3. Adet, her klipsten kaç tane basılacağıdır", Location = new Point(UiMargin, c2.Bottom + UiGap), Size = new Size(cardW, 112) };
-            h.Controls.Add(c3);
-            Panel qty = new Panel { Location = new Point(UiPad, 46), Size = new Size(cardW - 2 * UiPad, 54), BackColor = UiCard };
-            qty.Paint += (s, e) =>
-            {
-                Graphics g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                RectangleF chip = new RectangleF(0, 12, 48, 28);
-                using (GraphicsPath p = UiRound(chip, 6f))
-                {
-                    g.SetClip(p);
-                    using (Brush b1 = new SolidBrush(light)) g.FillRectangle(b1, chip.X, chip.Y, chip.Width, 14);
-                    using (Brush b2 = new SolidBrush(dark)) g.FillRectangle(b2, chip.X, chip.Y + 14, chip.Width, 14);
-                    g.ResetClip();
-                    using (Pen pen = new Pen(UiField)) g.DrawPath(pen, p);
-                }
-                using (Font f = UiF(10f))
-                using (Font fb = UiF(10f, true))
-                using (Brush tb = new SolidBrush(UiText))
-                using (Brush ab = new SolidBrush(UiAccent))
-                {
-                    g.DrawString("Mavi + beyaz çiftine  2 adet  yazarsanız:", f, tb, 58, 4);
-                    g.DrawString("7 klips × 2 adet = 14 klips basılır", fb, ab, 58, 28);
-                }
-            };
-            c3.Controls.Add(qty);
-
-            int by = c3.Bottom + UiGap;
-            ModernButton bClose = UiButton(h, "Kapat", "", ButtonKind.Secondary, w - UiMargin - 220 - 8 - 96, by, 96, 44);
-            ModernButton bIns = UiButton(h, "Bu örneği kutuya yaz", "", ButtonKind.Primary, w - UiMargin - 220, by, 220, 44);
-            bIns.Font = UiF(10f, true);
-            uiTips.SetToolTip(bIns, "Yukarıdaki 3 satırı isim kutusuna yazar; sonra kendi isimlerinizle değiştirin.");
-            bClose.Click += (s, e) => h.Close();
-            bIns.Click += (s, e) =>
-            {
-                string cur = target.Text.TrimEnd();
-                if (cur.Length > 0 && MessageBox.Show(h, "Kutudaki yazılar örnekle değiştirilsin mi?\n(Hayır derseniz örnek alta eklenir.)",
-                        "Örnek", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.No)
-                    target.Text = cur + "\r\n" + example;
-                else
-                    target.Text = example;
-                h.Close();
-            };
-            h.ClientSize = new Size(w, by + 44 + UiMargin);
-            h.ShowDialog(owner);
-            h.Dispose();
-        }
-
-        // Yardım penceresindeki küçük klips çizimi. bot == null: numara klipsi (koyu gövde, açık yazı).
-        private static void DrawHelpClip(Graphics g, RectangleF r, Color dark, Color light, string top, string bot)
-        {
-            using (GraphicsPath p = UiRound(r, 8f))
-            {
-                g.SetClip(p);
-                if (bot == null)
-                {
-                    using (Brush b = new SolidBrush(dark)) g.FillRectangle(b, r);
-                    using (Font f = UiF(12f, true))
-                    using (Brush tb = new SolidBrush(light))
-                    using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                        g.DrawString(top, f, tb, r, sf);
-                }
-                else
-                {
-                    RectangleF up = new RectangleF(r.X, r.Y, r.Width, r.Height / 2), lo = new RectangleF(r.X, r.Y + r.Height / 2, r.Width, r.Height / 2);
-                    using (Brush b1 = new SolidBrush(light)) g.FillRectangle(b1, up);
-                    using (Brush b2 = new SolidBrush(dark)) g.FillRectangle(b2, lo);
-                    using (Font f = UiF(9.5f, true))
-                    using (Brush db = new SolidBrush(dark))
-                    using (Brush lb = new SolidBrush(light))
-                    using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
-                    {
-                        g.DrawString(top, f, db, up, sf);
-                        g.DrawString(bot, f, lb, lo, sf);
-                    }
-                }
-                g.ResetClip();
-                using (Pen pen = new Pen(Color.FromArgb(203, 213, 225))) g.DrawPath(pen, p);
-            }
-        }
-
-        private void RunBatchGeneration(List<string[]> names, List<int[]> combos)
-        {
-            bool useSoftG = (chkSoftG != null && chkSoftG.Checked);
-            foreach (var nm in names) { if (IsSeqEntry(nm)) continue; nm[0] = ProcessTextWithSoftG(nm[0], useSoftG); nm[1] = ProcessTextWithSoftG(nm[1], useSoftG); }
-
-            int total = 0;
-            foreach (var c in combos) total += c[2];
-            total *= names.Count;
-
-            string outPath;
-            using (SaveFileDialog sfd = new SaveFileDialog())
-            {
-                sfd.Title = "Toplu Klips 3MF Dosyasını Kaydet";
-                sfd.Filter = "3MF Proje Dosyası (*.3mf)|*.3mf|Tüm Dosyalar (*.*)|*.*";
-                sfd.DefaultExt = "3mf";
-                sfd.AddExtension = true;
-                string dir = !string.IsNullOrEmpty(lastGeneratedPath) ? Path.GetDirectoryName(lastGeneratedPath) : null;
-                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) dir = Path.GetDirectoryName(Application.ExecutablePath);
-                sfd.InitialDirectory = dir;
-                sfd.FileName = string.Format("Toplu Klips {0} adet.3mf", total);
-                if (sfd.ShowDialog(this) != DialogResult.OK) return;
-                outPath = sfd.FileName;
-            }
-
-            string bakPath = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
-            if (currentMode == GeneratorMode.IsimliKlips && txtBakPath != null && File.Exists(txtBakPath.Text.Trim())) bakPath = txtBakPath.Text.Trim();
-            double emboss = (double)numEmboss.Value;
-            double embed = (double)numEmbed.Value;
-            if (numChamfer != null) PigeonRingGenerator.DefaultOverhangChamferDeg = (double)numChamfer.Value;
-            string material = cmbMaterial.SelectedItem != null ? cmbMaterial.SelectedItem.ToString() : "PLA";
-            string speed = (rbSpeedSlow != null && rbSpeedSlow.Checked) ? "slow" : "fast";
-            bool autoSpread = chkAutoSpread != null && chkAutoSpread.Checked;
-            string fontTop = cmbFontTop.SelectedItem != null ? cmbFontTop.SelectedItem.ToString() : "Trebuchet MS";
-            string fontBot = cmbFontBot.SelectedItem != null ? cmbFontBot.SelectedItem.ToString() : "Trebuchet MS";
-            double hTop = (double)numTextHeightTop.Value, hBot = (double)numTextHeightBot.Value;
-            double gTop = (double)numCharGapTop.Value, gBot = (double)numCharGapBot.Value;
-            double wTop = (double)numWidthScaleTop.Value, wBot = (double)numWidthScaleBot.Value;
-            double sTop = numStretchTop != null ? (double)numStretchTop.Value : 100.0;
-            double sBot = numStretchBot != null ? (double)numStretchBot.Value : 100.0;
-            string[] fil = new string[4];
-            for (int i = 0; i < 4; i++) fil[i] = ColorToHex(batchFilColors[i]);
-            int perPlate = batchPerPlate;
-            string fontSeq = cmbSeqFont != null && cmbSeqFont.SelectedItem != null ? cmbSeqFont.SelectedItem.ToString() : fontTop;
-            double seqH = Math.Min(9.0, (double)numSeqHeight.Value);
-            double seqStr = (double)numSeqStretch.Value;
-            double seqG = (double)numSeqGap.Value;
-            double seqW = (double)numSeqWidth.Value;
-
-            btnGenerate.Enabled = false;
-            btnGenerate.Text = "Oluşturuluyor...";
-            txtLog.Clear();
-            SetLogDrawer(true);
-
-            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
-            {
-                bool success = ExecuteBatchGeneration(bakPath, outPath, names, combos, fil, emboss, embed, fontTop, fontBot,
-                    hTop, hBot, gTop, gBot, wTop, wBot, sTop, sBot, useSoftG, AppendLog, material, speed, autoSpread, perPlate,
-                    fontSeq, seqH, seqG, seqW, seqStr);
-                if (success) lastGeneratedPath = outPath;
-                this.Invoke(new Action(() =>
-                {
-                    btnGenerate.Enabled = true;
-                    btnGenerate.Text = GenerateButtonText();
-                    if (success)
-                        MessageBox.Show(string.Format("'{0}' toplu projesi üretildi.\n\n{1} klips, {2} tabla\nKonum: {3}",
-                            Path.GetFileName(outPath), total, (total + perPlate - 1) / perPlate, outPath),
-                            "İşlem Tamamlandı", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    else
-                        MessageBox.Show("Toplu üretim sırasında bir hata oluştu. Ayrıntılar işlem günlüğünde.", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }));
-            });
-        }
-
         private void ShowLogWindow() { SetLogDrawer(true); }
 
         private void SetLogDrawer(bool open)
         {
-            if (logDrawer == null || logDrawerOpen == open) return;
+            if (logDrawer == null) return;
+            if (open && basketDrawerOpen) { basketDrawerOpen = false; if (basketDrawer != null) { basketDrawer.Visible = false; basketDrawer.Left = baseClientW; } }
+            if (logDrawerOpen == open) return;
             logDrawerOpen = open;
             if (open)
             {
-                // Pencere ekranın sağından taşacaksa önce sola kaydır
-                Rectangle wa = Screen.FromControl(this).WorkingArea;
-                if (this.Left + this.Width - this.ClientSize.Width + baseClientW + LogDrawerW > wa.Right)
-                    this.Left = Math.Max(wa.Left, wa.Right - (this.Width - this.ClientSize.Width) - baseClientW - LogDrawerW);
+                logDrawer.Left = baseClientW;
                 logDrawer.Visible = true;
+                logDrawer.BringToFront();
+            }
+            logDrawerTimer.Start();
+        }
+
+        private void SetBasketDrawer(bool open)
+        {
+            if (basketDrawer == null) return;
+            if (open && logDrawerOpen) { logDrawerOpen = false; if (logDrawer != null) { logDrawer.Visible = false; logDrawer.Left = baseClientW; } }
+            if (basketDrawerOpen == open) return;
+            basketDrawerOpen = open;
+            if (open)
+            {
+                basketDrawer.Left = baseClientW;
+                basketDrawer.Visible = true;
+                basketDrawer.BringToFront();
             }
             logDrawerTimer.Start();
         }
 
         private void LogDrawerTimer_Tick(object sender, EventArgs e)
         {
-            int target = baseClientW + (logDrawerOpen ? LogDrawerW : 0);
-            int cur = this.ClientSize.Width;
-            if (cur == target) { logDrawerTimer.Stop(); return; }
-            int step = Math.Max(12, Math.Abs(target - cur) / 3);
-            int next = cur < target ? Math.Min(target, cur + step) : Math.Max(target, cur - step);
-            this.ClientSize = new Size(next, this.ClientSize.Height);
-            if (next == target)
+            DrawerPanel activeDrawer = basketDrawerOpen ? basketDrawer : (logDrawerOpen ? logDrawer : null);
+            if (activeDrawer != null)
             {
-                logDrawerTimer.Stop();
-                if (logDrawerOpen) { txtLog.SelectionStart = txtLog.TextLength; txtLog.ScrollToCaret(); }
-                else logDrawer.Visible = false;
+                int targetLeft = baseClientW - activeDrawer.Width;
+                int cur = activeDrawer.Left;
+                if (cur == targetLeft)
+                {
+                    logDrawerTimer.Stop();
+                    if (logDrawerOpen) { txtLog.SelectionStart = txtLog.TextLength; txtLog.ScrollToCaret(); }
+                    return;
+                }
+                int step = Math.Max(18, Math.Abs(cur - targetLeft) / 3);
+                int next = cur > targetLeft ? Math.Max(targetLeft, cur - step) : Math.Min(targetLeft, cur + step);
+                activeDrawer.Left = next;
+                if (next == targetLeft)
+                {
+                    logDrawerTimer.Stop();
+                    if (logDrawerOpen) { txtLog.SelectionStart = txtLog.TextLength; txtLog.ScrollToCaret(); }
+                }
+                return;
             }
+            bool anyMoving = false;
+            if (logDrawer != null && logDrawer.Visible)
+            {
+                int next = Math.Min(baseClientW, logDrawer.Left + Math.Max(20, (baseClientW - logDrawer.Left) / 2));
+                logDrawer.Left = next;
+                if (next >= baseClientW) logDrawer.Visible = false; else anyMoving = true;
+            }
+            if (basketDrawer != null && basketDrawer.Visible)
+            {
+                int next = Math.Min(baseClientW, basketDrawer.Left + Math.Max(20, (baseClientW - basketDrawer.Left) / 2));
+                basketDrawer.Left = next;
+                if (next >= baseClientW) basketDrawer.Visible = false; else anyMoving = true;
+            }
+            if (!anyMoving) logDrawerTimer.Stop();
         }
 
         protected override void OnPaint(PaintEventArgs e)
@@ -8362,7 +7935,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             this.ForeColor = UiText;
             this.DoubleBuffered = true;
 
-            uiTips = new ToolTip { AutoPopDelay = 15000, InitialDelay = 400 };
+            uiTips = new ToolTip { AutoPopDelay = 20000, InitialDelay = 850, ReshowDelay = 300 };
 
             // ==========================================
             // ÜST BAR: logo, başlık, mod açıklaması, mod seçici
@@ -8399,7 +7972,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             lblModeDesc = new Label
             {
                 Location = new Point(UiMargin + 50, 38),
-                Size = new Size(520, 18),
+                Size = new Size(340, 18),
                 Font = UiF(8.75f),
                 ForeColor = UiMuted,
                 BackColor = UiCard,
@@ -8408,6 +7981,27 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             };
             pnlHeader.Controls.Add(lblModeDesc);
 
+            Label lblPrinterSlots = new Label
+            {
+                Text = "Yazıcı Slotları (E1–E4)",
+                Location = new Point(506, 8),
+                Size = new Size(180, 16),
+                Font = UiF(8f, true),
+                ForeColor = UiMuted,
+                BackColor = UiCard,
+                TextAlign = ContentAlignment.MiddleCenter,
+                UseMnemonic = false
+            };
+            pnlHeader.Controls.Add(lblPrinterSlots);
+
+            Color[] defSlotCols = { Color.FromArgb(250, 204, 21), Color.FromArgb(220, 38, 38), Color.FromArgb(17, 24, 39), Color.White };
+            for (int si = 0; si < 4; si++)
+            {
+                int slotIdx = si;
+                printerSlotChips[si] = UiSwatch(pnlHeader, 528 + si * 36, 28, defSlotCols[si], (si + 1).ToString(), (s, e) => OnPrinterSlotChipClick(slotIdx), "");
+            }
+            RefreshPrinterSlotChips();
+
             const int segW = 118, segH = 32;
             SegmentTrack modeTrack = new SegmentTrack { Size = new Size(3 * segW + 8, segH + 8) };
             modeTrack.Location = new Point(clientW - UiMargin - modeTrack.Width, (headerH - modeTrack.Height) / 2);
@@ -8415,65 +8009,41 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             btnModeIsimli = UiButton(modeTrack, "İsimli Klips", "", ButtonKind.Segment, 4, 4, segW, segH);
             btnModeSirali = UiButton(modeTrack, "Sıralı Klips", "", ButtonKind.Segment, 4 + segW, 4, segW, segH);
             btnModeMarka = UiButton(modeTrack, "Marka Tipi", "", ButtonKind.Segment, 4 + 2 * segW, 4, segW, segH);
-            ModernButton btnBatch = UiButton(pnlHeader, "Toplu Üretim", "", ButtonKind.Secondary, modeTrack.Left - 12 - 128, (headerH - 36) / 2, 128, 36);
-            btnBatch.Click += (s, e) => ShowBatchDialog();
-            btnBatch.BringToFront();
-            uiTips.SetToolTip(btnBatch, "Birden çok isim ve koyu-açık renk çiftini adetleriyle tek 3MF'te üretir.");
             btnModeIsimli.Click += (s, e) => SetMode(GeneratorMode.IsimliKlips);
             btnModeSirali.Click += (s, e) => SetMode(GeneratorMode.SiraliKlips);
             btnModeMarka.Click += (s, e) => SetMode(GeneratorMode.MarkaTipi);
 
             // ==========================================
-            // ALT BAR: hız, dosya işlemleri, ana eylem
+            // ALT BAR: sade dosya eylemleri, sepet ve ana üretim
             // ==========================================
             BarPanel pnlFooter = new BarPanel { Dock = DockStyle.Bottom, Height = footerH, LineAtBottom = false };
             this.Controls.Add(pnlFooter);
 
-            Label lblSpeed = new Label { Text = "Baskı hızı", Location = new Point(UiMargin, 29), AutoSize = true, Font = UiF(8.75f), ForeColor = UiMuted, BackColor = UiCard };
-            pnlFooter.Controls.Add(lblSpeed);
-            SegmentTrack speedTrack = new SegmentTrack { Location = new Point(UiMargin + 72, 18), Size = new Size(172, 40) };
-            pnlFooter.Controls.Add(speedTrack);
-            rbSpeedFast = new SegmentRadio { Text = "Hızlı", Location = new Point(4, 4), Size = new Size(82, 32), Checked = true };
-            rbSpeedSlow = new SegmentRadio { Text = "Yavaş", Location = new Point(86, 4), Size = new Size(82, 32) };
-            speedTrack.Controls.Add(rbSpeedFast);
-            speedTrack.Controls.Add(rbSpeedSlow);
-            uiTips.SetToolTip(rbSpeedFast, "Standart hızlar: 50 / 80 / 300 mm/s");
-            uiTips.SetToolTip(rbSpeedSlow, "Yavaş ve güvenli ilk katman: 18 / 30 / 45 mm/s");
+            int fx = UiMargin;
+            btnOpenOrca = UiButton(pnlFooter, "Orca", "", ButtonKind.Ghost, fx, 20, 68, 36); fx += 68 + 6;
+            btnLoad3mf = UiButton(pnlFooter, "Yükle", "", ButtonKind.Ghost, fx, 20, 68, 36); fx += 68 + 6;
+            btnHistory = UiButton(pnlFooter, "Geçmiş", "", ButtonKind.Ghost, fx, 20, 74, 36); fx += 74 + 6;
+            btnContacts = UiButton(pnlFooter, "Rehber", "", ButtonKind.Ghost, fx, 20, 76, 36);
 
-            int fx = UiMargin + 72 + 172 + 24;
-            btnOpenOrca = UiButton(pnlFooter, "OrcaSlicer", "", ButtonKind.Ghost, fx, 20, 108, 36); fx += 108 + 4;
-            btnOpenFolder = UiButton(pnlFooter, "Klasör", "", ButtonKind.Ghost, fx, 20, 84, 36); fx += 84 + 4;
-            btnLoad3mf = UiButton(pnlFooter, "Ayar Yükle", "", ButtonKind.Ghost, fx, 20, 106, 36); fx += 106 + 4;
-            btnViewInfo = UiButton(pnlFooter, "Rapor", "", ButtonKind.Ghost, fx, 20, 80, 36); fx += 80 + 4;
-            btnShowLog = UiButton(pnlFooter, "Günlük", "", ButtonKind.Ghost, fx, 20, 86, 36);
             btnOpenOrca.Click += BtnOpenOrca_Click;
-            btnOpenFolder.Click += BtnOpenFolder_Click;
             btnLoad3mf.Click += BtnLoad3mf_Click;
-            btnViewInfo.Click += BtnViewInfo_Click;
-            btnShowLog.Click += (s, e) => SetLogDrawer(!logDrawerOpen);
+            btnHistory.Click += (s, e) => ShowPrintHistoryDialog();
+            btnContacts.Click += (s, e) => ShowContactsDialog();
             uiTips.SetToolTip(btnOpenOrca, "Son üretilen dosyayı OrcaSlicer'da açar.");
-            uiTips.SetToolTip(btnOpenFolder, "Son üretilen dosyanın klasörünü açar.");
-            uiTips.SetToolTip(btnLoad3mf, "Daha önce üretilmiş bir .3mf dosyasının ayarlarını geri yükler.");
-            uiTips.SetToolTip(btnViewInfo, "Son üretilen dosyanın _bilgi.txt raporunu açar.");
-            uiTips.SetToolTip(btnShowLog, "İşlem günlüğünü açar / kapatır (Esc ile kapanır).");
+            uiTips.SetToolTip(btnLoad3mf, "Daha önce üretilmiş tekli veya toplu .3mf dosyasının ayarlarını geri yükler.");
+            uiTips.SetToolTip(btnHistory, "Eskiden basılan klipslerin listesini açar; tek tıkla tekrar yükleyip basabilirsiniz.");
+            uiTips.SetToolTip(btnContacts, "Sürekli baskı yaptığınız kişilerin ad, telefon ve son ayarlarını saklayan rehberi açar.");
 
-            btnPreview = UiButton(pnlFooter, UiIconsAvailable ? "" : "3D", "\uE890", ButtonKind.Primary, clientW - UiMargin - 52, 14, 52, 48);
-            btnPreview.GroupSide = 2;
-            btnPreview.AccessibleName = "3D Önizleme";
-            btnGenerate = UiButton(pnlFooter, "3MF Oluştur", "", ButtonKind.Primary, btnPreview.Left - 1 - 200, 14, 200, 48);
-            ((ModernButton)btnGenerate).GroupSide = 1;
+            btnGenerate = UiButton(pnlFooter, "3MF Oluştur", "", ButtonKind.Primary, clientW - UiMargin - 176, 14, 176, 48);
             btnGenerate.Font = UiF(10.5f, true);
             btnGenerate.Click += BtnGenerate_Click;
-            btnPreview.Click += (s, e) =>
-            {
-                try { ShowProjectPreview(); }
-                catch (Exception ex)
-                {
-                    try { File.AppendAllText(Path.Combine(GetAppDataDir(), "generator.log"), "ÖNİZLEME HATASI: " + ex + "\r\n", Encoding.UTF8); } catch { }
-                    MessageBox.Show(this, "Önizleme açılamadı: " + ex.Message, "Önizleme", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-            };
-            uiTips.SetToolTip(btnPreview, "Önizleme: dosyayı kaydetmeden tablayı ve parçaları 3D gösterir.");
+
+            btnOpenBasket = UiButton(pnlFooter, "Sepet (0)", "", ButtonKind.Secondary, btnGenerate.Left - 104 - 12, 18, 104, 40);
+            btnAddToBasket = UiButton(pnlFooter, "Sepete Ekle", "", ButtonKind.Secondary, btnOpenBasket.Left - 112 - 8, 18, 112, 40);
+            btnAddToBasket.Click += BtnAddToBasket_Click;
+            btnOpenBasket.Click += (s, e) => SetBasketDrawer(!basketDrawerOpen);
+            uiTips.SetToolTip(btnAddToBasket, "Aktif sekmedeki tasarımı baskı sepetine ekler.");
+            uiTips.SetToolTip(btnOpenBasket, "Baskı sepetini açar / kapatır (Esc ile kapanır).");
 
             // ==========================================
             // SOL ÜST: ÜST YAZI
@@ -8484,19 +8054,33 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             chkSoftG = tgSoftG;
             grpTop.Controls.Add(chkSoftG);
             chkSoftG.Size = new Size(tgSoftG.PreferredW, 24);
-            chkSoftG.Location = new Point(UiCardW - UiPad - chkSoftG.Width, 15);
+            chkSoftG.Location = new Point(UiCardW - UiPad - chkSoftG.Width, 13);
             chkSoftG.CheckedChanged += (s, e) => UpdateFontPreview();
             uiTips.SetToolTip(chkSoftG, "Ğ, Ş, Ç, İ, Ö, Ü harflerini kopmayan tek parça (manifold) glif olarak üretir.");
 
+            ToggleSwitch tgSpreadTop = new ToggleSwitch { Text = "Kısa yazıyı yay" };
+            chkAutoSpreadTop = tgSpreadTop;
+            grpTop.Controls.Add(chkAutoSpreadTop);
+            chkAutoSpreadTop.Size = new Size(tgSpreadTop.PreferredW, 24);
+            chkAutoSpreadTop.Location = new Point(chkSoftG.Left - chkAutoSpreadTop.Width - 10, 13);
+            chkAutoSpreadTop.Checked = false;
+            chkAutoSpreadTop.CheckedChanged += (s, e) => { SyncAutoSpreadGaps(); UpdateFontPreview(); };
+            uiTips.SetToolTip(chkAutoSpreadTop, "Üst satır kısaysa harf aralığını otomatik açarak yaya yayar.");
+
+            ModernButton btnQuickAddContact = UiButton(grpTop, "+ Rehbere Ekle", "", ButtonKind.Secondary, chkAutoSpreadTop.Left - 110 - 10, 13, 110, 24);
+            btnQuickAddContact.Font = UiF(8f, true);
+            btnQuickAddContact.Click += (s, e) => QuickAddCurrentToContacts();
+            uiTips.SetToolTip(btnQuickAddContact, "Ana ekrandaki Ad Soyad, Telefon ve son ayarları tek tıkla Rehber'e kaydeder.");
+
             txtTopText = UiTextBox(grpTop, UiPad, UiRow[0], inW, 52, 13f);
-            txtTopText.Text = "G.CIVAN";
+            txtTopText.Text = "";
             txtTopText.TextChanged += TxtTopText_TextChanged;
 
             UiLabel(grpTop, "Yazı tipi", UiCol(0), UiRow[1], UiSpan(2));
             cmbFontTop = UiCombo(grpTop, UiCol(0), UiShellY(1), UiSpan(2), true);
             numTextHeightTop = UiNumber(grpTop, "Harf boyu", "mm", 2, 1, 2.00m, 9.00m, 3.40m, 2, 0.05m);
             numStretchTop = UiNumber(grpTop, "Dikey boy", "%", 3, 1, 70m, 180m, 100m, 0, 5m);
-            numCharGapTop = UiNumber(grpTop, "Harf aralığı", "mm", 0, 2, -1.00m, 2.50m, 0.00m, 2, 0.05m);
+            numCharGapTop = UiNumber(grpTop, "Harf aralığı", "mm", 0, 2, -1.00m, 3.00m, 0.00m, 2, 0.05m);
             numWidthScaleTop = UiNumber(grpTop, "Kalınlık", "mm", 1, 2, 0.00m, 0.50m, 0.00m, 2, 0.02m);
             UiLabel(grpTop, "Font ara", UiCol(2), UiRow[2], UiColW);
             txtFontFilter = UiTextBox(grpTop, UiCol(2), UiShellY(2), UiColW);
@@ -8510,15 +8094,24 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             // ==========================================
             grpBot = UiMakeCard("Alt Yazı", xL, yB);
 
+            ToggleSwitch tgSpreadBot = new ToggleSwitch { Text = "Kısa yazıyı yay" };
+            chkAutoSpreadBot = tgSpreadBot;
+            grpBot.Controls.Add(chkAutoSpreadBot);
+            chkAutoSpreadBot.Size = new Size(tgSpreadBot.PreferredW, 24);
+            chkAutoSpreadBot.Location = new Point(UiCardW - UiPad - chkAutoSpreadBot.Width, 13);
+            chkAutoSpreadBot.Checked = false;
+            chkAutoSpreadBot.CheckedChanged += (s, e) => { SyncAutoSpreadGaps(); UpdateFontPreview(); };
+            uiTips.SetToolTip(chkAutoSpreadBot, "Alt satır (telefon/numara) kısaysa harf aralığını otomatik açarak yaya yayar.");
+
             txtBotText = UiTextBox(grpBot, UiPad, UiRow[0], inW, 52, 13f);
-            txtBotText.Text = "0506 938 19 49";
+            txtBotText.Text = "";
             txtBotText.TextChanged += TxtBotText_TextChanged;
 
             UiLabel(grpBot, "Yazı tipi", UiCol(0), UiRow[1], UiSpan(2));
             cmbFontBot = UiCombo(grpBot, UiCol(0), UiShellY(1), UiSpan(2), true);
             numTextHeightBot = UiNumber(grpBot, "Harf boyu", "mm", 2, 1, 2.00m, 9.00m, 3.40m, 2, 0.05m);
             numStretchBot = UiNumber(grpBot, "Dikey boy", "%", 3, 1, 70m, 180m, 100m, 0, 5m);
-            numCharGapBot = UiNumber(grpBot, "Harf aralığı", "mm", 0, 2, -1.00m, 2.50m, 0.00m, 2, 0.05m);
+            numCharGapBot = UiNumber(grpBot, "Harf aralığı", "mm", 0, 2, -1.00m, 3.00m, 0.00m, 2, 0.05m);
             numWidthScaleBot = UiNumber(grpBot, "Kalınlık", "mm", 1, 2, 0.00m, 0.50m, 0.00m, 2, 0.02m);
             btnSyncFonts = UiButton(grpBot, "Üst fontu al", "", ButtonKind.Secondary, UiCol(2), UiShellY(2), UiColW, UiShellH);
             btnSyncFonts.Click += (s, e) =>
@@ -8551,15 +8144,12 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 presets[i].Click += (s, e) => SetSeqRange(1, end);
             }
             btnPreset10 = presets[0]; btnPreset20 = presets[1]; btnPreset30 = presets[2]; btnPreset40 = presets[3]; btnPreset50 = presets[4];
+            ((ModernButton)btnPreset10).Active = true;
 
             numSeqStart = UiNumber(grpSeqNums, "Başlangıç", "", 0, 1, 1, 999, 1, 0, 1);
             numSeqStart.ValueChanged += (s, e) => UpdateSeqTotal();
             numSeqEnd = UiNumber(grpSeqNums, "Bitiş", "", 1, 1, 1, 999, 10, 0, 1);
             numSeqEnd.ValueChanged += (s, e) => UpdateSeqTotal();
-            UiLabel(grpSeqNums, "Katman", UiCol(2), UiRow[1], UiColW);
-            cmbSeqLayerHeight = UiCombo(grpSeqNums, UiCol(2), UiShellY(1), UiColW);
-            cmbSeqLayerHeight.Items.AddRange(new object[] { "0.12 mm", "0.16 mm", "0.20 mm" });
-            cmbSeqLayerHeight.SelectedIndex = 0;
 
             UiLabel(grpSeqNums, "Dişi + Erkek", UiCol(3), UiRow[1], UiColW);
             ToggleSwitch tgGender = new ToggleSwitch { Text = "Ekle (+2)", Checked = true };
@@ -8570,7 +8160,14 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             chkIncludeGender.CheckedChanged += (s, e) => UpdateSeqTotal();
             uiTips.SetToolTip(chkIncludeGender, "Sete DİŞİ ve ERKEK yazılı 2 ekstra klips ekler.");
 
-            lblSeqTotalCount = new PillLabel { Location = new Point(UiPad, UiShellY(2) - 8), Size = new Size(inW, 40), Font = UiF(9.5f, true) };
+            UiLabel(grpSeqNums, "Tekil no (boşsa aralık)", UiCol(0), UiRow[2], 238);
+            txtSeqCustom = UiTextBox(grpSeqNums, UiCol(0), UiShellY(2), 238, UiShellH, 10f);
+            txtSeqCustom.TextChanged += (s, e) => UpdateSeqTotal();
+            txtSeqCustom.Enter += (s, e) => UpdateSeqPresetButtons();
+            txtSeqCustom.Leave += (s, e) => UpdateSeqPresetButtons();
+            uiTips.SetToolTip(txtSeqCustom, "Kaybolan/kırılan numaralar için virgül veya boşlukla yazın (ör. 08 veya 03, 08, 15).\nDoluysa Başlangıç-Bitiş yerine sadece bunlar basılır.");
+
+            lblSeqTotalCount = new PillLabel { Location = new Point(UiPad + 248, UiShellY(2)), Size = new Size(inW - 248, UiShellH), Font = UiF(8.75f, true) };
             grpSeqNums.Controls.Add(lblSeqTotalCount);
 
             // ==========================================
@@ -8578,6 +8175,15 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             // ==========================================
             grpSeqFont = UiMakeCard("Yazı Tipi", xL, yB);
             grpSeqFont.Visible = false;
+
+            ToggleSwitch tgSpreadSeq = new ToggleSwitch { Text = "Kısa yazıyı yay" };
+            chkAutoSpreadSeq = tgSpreadSeq;
+            grpSeqFont.Controls.Add(chkAutoSpreadSeq);
+            chkAutoSpreadSeq.Size = new Size(tgSpreadSeq.PreferredW, 24);
+            chkAutoSpreadSeq.Location = new Point(UiCardW - UiPad - chkAutoSpreadSeq.Width, 13);
+            chkAutoSpreadSeq.Checked = false;
+            chkAutoSpreadSeq.CheckedChanged += (s, e) => { SyncAutoSpreadGaps(); UpdateFontPreview(); };
+            uiTips.SetToolTip(chkAutoSpreadSeq, "Sıralı numara kısaysa harf aralığını otomatik açarak yaya yayar.");
 
             UiLabel(grpSeqFont, "Yazı tipi", UiCol(0), UiRow[0], UiSpan(2));
             cmbSeqFont = UiCombo(grpSeqFont, UiCol(0), UiShellY(0), UiSpan(2), true);
@@ -8589,7 +8195,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
             numSeqHeight = UiNumber(grpSeqFont, "Harf boyu", "mm", 0, 1, 2.00m, 9.00m, 7.00m, 2, 0.05m);
             numSeqStretch = UiNumber(grpSeqFont, "Dikey boy", "%", 1, 1, 70m, 180m, 100m, 0, 5m);
-            numSeqGap = UiNumber(grpSeqFont, "Harf aralığı", "mm", 2, 1, -1.00m, 2.50m, 0.00m, 2, 0.05m);
+            numSeqGap = UiNumber(grpSeqFont, "Harf aralığı", "mm", 2, 1, -1.00m, 3.00m, 0.00m, 2, 0.05m);
             numSeqWidth = UiNumber(grpSeqFont, "Kalınlık", "mm", 3, 1, 0.00m, 0.50m, 0.00m, 2, 0.02m);
             numSeqHeight.ValueChanged += (s, e) => UpdateFontPreview();
             numSeqStretch.ValueChanged += (s, e) => UpdateFontPreview();
@@ -8603,10 +8209,15 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             // ==========================================
             grpPreview = UiMakeCard("Önizleme", xR, yA);
 
+            ModernButton btn3DPreview = UiButton(grpPreview, "3D Önizle", "", ButtonKind.Secondary, UiCardW - UiPad - 84, 13, 84, 24);
+            btn3DPreview.Font = UiF(8f, true);
+            btn3DPreview.Click += (s, e) => ShowProjectPreview();
+            uiTips.SetToolTip(btn3DPreview, "Üretilecek tablaları ve klipsleri 3D önizlemede gösterir.");
+
             lblScaleInfo = new Label
             {
-                Location = new Point(130, 20),
-                Size = new Size(UiCardW - UiPad - 130, 18),
+                Location = new Point(105, 20),
+                Size = new Size(btn3DPreview.Left - 113, 18),
                 Font = UiF(8.5f),
                 ForeColor = UiMuted,
                 TextAlign = ContentAlignment.TopRight,
@@ -8618,59 +8229,182 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             pnlFontPreview = new DoubleBufferedPanel
             {
                 Location = new Point(UiPad, UiRow[0]),
-                Size = new Size(inW, UiCardH - UiRow[0] - UiPad + 2),
+                Size = new Size(inW, UiCardH - UiRow[0] - UiPad - 26),
                 BackColor = UiCard
             };
             pnlFontPreview.Paint += PnlFontPreview_Paint;
             grpPreview.Controls.Add(pnlFontPreview);
 
+            lblPreviewSummary = new PillLabel
+            {
+                Location = new Point(UiPad, UiCardH - UiPad - 20),
+                Size = new Size(inW, 24),
+                Font = UiF(8.25f, true),
+                TextAlign = ContentAlignment.MiddleLeft
+            };
+            grpPreview.Controls.Add(lblPreviewSummary);
+
             // ==========================================
-            // SAĞ ALT: BASKI AYARLARI (tüm modlar)
+            // SAĞ ALT: BASKI AYARLARI (sadeleştirilmiş 3 satır)
             // ==========================================
             grpParams = UiMakeCard("Baskı Ayarları", xR, yB);
-            ToggleSwitch tgSpread = new ToggleSwitch { Text = "Kısa yazıyı yaya yay", Checked = false };
-            chkAutoSpread = tgSpread;
-            grpParams.Controls.Add(chkAutoSpread);
-            chkAutoSpread.Size = new Size(tgSpread.PreferredW, 24);
-            chkAutoSpread.Location = new Point(UiCardW - UiPad - chkAutoSpread.Width, 15);
-            chkAutoSpread.CheckedChanged += (s, e) => UpdateFontPreview();
-            uiTips.SetToolTip(chkAutoSpread, "Açıkken, harf aralığı 0.00-0.05 mm olan kısa yazıların harfleri güvenli yay boyunca otomatik açılır.\nKapalıyken (varsayılan) yazı fontun doğal aralığıyla ortalanır.");
 
-            UiLabel(grpParams, "Malzeme", UiCol(0), UiRow[0], UiColW);
+            selectedBakPath = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
+            numEmboss = new NumericUpDown { Minimum = 0.00m, Maximum = 1.00m, DecimalPlaces = 2, Increment = 0.05m, Value = 0.20m };
+            numEmbed = new NumericUpDown { Minimum = 0.30m, Maximum = 1.00m, DecimalPlaces = 2, Increment = 0.05m, Value = 0.60m };
+            numChamfer = new NumericUpDown { Minimum = 0m, Maximum = 60m, DecimalPlaces = 0, Increment = 5m, Value = 0m };
+
+            btnAdvancedGeo = UiButton(grpParams, "Gelişmiş", "", ButtonKind.Secondary, UiCardW - UiPad - 76, 13, 76, 24);
+            btnAdvancedGeo.Font = UiF(8f, true);
+            btnAdvancedGeo.Click += (s, e) => ShowAdvancedGeometryDialog();
+            uiTips.SetToolTip(btnAdvancedGeo, "Kabartma, Gömülme, Sarkma pahı ve özel .3mf.bak şablon dosyası ayarları.");
+
+            btnColorTemp = UiButton(grpParams, "Renk Isısı", "", ButtonKind.Secondary, btnAdvancedGeo.Left - 84 - 6, 13, 84, 24);
+            btnColorTemp.Font = UiF(8f, true);
+            btnColorTemp.Click += (s, e) => ShowColorTempOverridesDialog();
+            RefreshColorTempButtonState();
+
+            chkNoBrim = new ToggleSwitch { Text = "Brimsiz" };
+            grpParams.Controls.Add(chkNoBrim);
+            chkNoBrim.Size = new Size(chkNoBrim.PreferredW, 24);
+            chkNoBrim.Location = new Point(btnColorTemp.Left - chkNoBrim.Width - 10, 13);
+            chkNoBrim.CheckedChanged += (s, e) => UpdatePreviewSummary();
+            uiTips.SetToolTip(chkNoBrim, "PLA ve PLA (3 Duvar) için brimi kapatır ve ilk katmanı yavaş (22 mm/s, 68°C tabla) basar. PETG'lerde zaten kapalıdır.");
+
+            lblColorCount = new Label
+            {
+                Location = new Point(chkNoBrim.Left - 86 - 10, 13),
+                Size = new Size(86, 24),
+                Font = UiF(8.25f, true),
+                ForeColor = Color.FromArgb(185, 28, 28),
+                BackColor = Color.FromArgb(254, 226, 226),
+                TextAlign = ContentAlignment.MiddleCenter,
+                Text = "5 / 4 RENK!",
+                Visible = false,
+                UseMnemonic = false
+            };
+            grpParams.Controls.Add(lblColorCount);
+            uiTips.SetToolTip(lblColorCount, "Snapmaker U1 maksimum 4 renk destekler.");
+
+            // SATIR 0: Malzeme, Katman, Yükseklik, Baskı Hızı
+            Label lblMat = UiLabel(grpParams, "Malzeme", UiCol(0), UiRow[0], UiColW);
             cmbMaterial = UiCombo(grpParams, UiCol(0), UiShellY(0), UiColW);
             cmbMaterial.Items.Add("PLA");
+            cmbMaterial.Items.Add("PLA (3 Duvar)");
             cmbMaterial.Items.Add("PETG");
+            cmbMaterial.Items.Add("PETG HIZLI");
             cmbMaterial.SelectedIndex = 0;
+            cmbMaterial.SelectedIndexChanged += (s, e) =>
+            {
+                RefreshColorTempButtonState();
+                if (cmbMaterial.SelectedItem != null)
+                {
+                    string m = cmbMaterial.SelectedItem.ToString();
+                    if (chkNoBrim != null && m.StartsWith("PETG", StringComparison.OrdinalIgnoreCase)) chkNoBrim.Checked = true;
+                    if (string.Equals(m, "PETG HIZLI", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (cmbLayerHeight != null) SetSelectedLayerHeight(0.16);
+                        if (rbSpeedFast != null) rbSpeedFast.Checked = true;
+                    }
+                }
+                UpdatePreviewSummary();
+            };
+            string matTip =
+                "• PLA: 3 duvar (wall_loops=3) · 205°C (ilk 215°C) · %100 fan · 0.93 akış · 16 mm³/s · Hızlı: 80/50/300 mm/s · Brim açık\n" +
+                "• PLA (3 Duvar): 3 duvar (wall_loops=3, sağlam) · 215°C (ilk 220°C) · %50-65 fan · 0.93 akış · 16 mm³/s · Hızlı: 80/50/300 mm/s · Brim açık\n" +
+                "• PETG: 3 duvar (sağlam) · 235°C (ilk 240°C) · 75/80°C tabla · %10-30 fan · 0.93 akış · Rahatlatılmış kilit · Hızlı: 80/50/300 mm/s · Brim kapalı\n" +
+                "• PETG HIZLI: 3 duvar (sağlam) · 240°C (ilk 240°C) · 75/80°C tabla · %15-35 fan · 0.93 akış · Rahatlatılmış kilit · Dış duvar: 105 mm/s, Küçük çevre: 65 mm/s · Varsayılan 0.16 mm · Brim kapalı";
+            uiTips.SetToolTip(cmbMaterial, matTip);
+            if (cmbMaterial.Parent != null) uiTips.SetToolTip(cmbMaterial.Parent, matTip);
+            uiTips.SetToolTip(lblMat, matTip);
 
-            numEmboss = UiNumber(grpParams, "Kabartma", "mm", 1, 0, 0.00m, 1.00m, 0.20m, 2, 0.05m);
-            uiTips.SetToolTip(numEmboss.Parent, "Yazının gövde yüzeyinden dışarı taşma yüksekliği.");
-            numEmbed = UiNumber(grpParams, "Gömülme", "mm", 2, 0, 0.30m, 1.00m, 0.60m, 2, 0.05m);
-            uiTips.SetToolTip(numEmbed.Parent, "Yazının gövdenin içine gömülen kök derinliği (kopmayı önler).");
-            numChamfer = UiNumber(grpParams, "Sarkma pahı", "°", 3, 0, 0m, 60m, 0m, 0, 5m);
-            uiTips.SetToolTip(numChamfer.Parent, "Harflerin alt kenarı gövdeden bu açıyla (dikeyden) eğimli çıkar, böylece kabartma sarkmaz.\n0 = kapalı (varsayılan, 0.20 mm kabartma için gerekmez).\n45° = kabartma 0.30 mm ve üstündeyse önerilir; küçük harflerde iç boşlukları biraz daraltır.");
+            UiLabel(grpParams, "Katman", UiCol(1), UiRow[0], UiColW);
+            cmbLayerHeight = UiCombo(grpParams, UiCol(1), UiShellY(0), UiColW);
+            cmbLayerHeight.Items.AddRange(new object[] { "0.12 mm", "0.16 mm", "0.20 mm" });
+            cmbLayerHeight.SelectedIndex = 0;
+            cmbLayerHeight.SelectedIndexChanged += (s, e) => UpdatePreviewSummary();
+            uiTips.SetToolTip(cmbLayerHeight, "Tüm malzemeler (PLA, PLA (3 Duvar), PETG, PETG HIZLI) ve tüm modlar için katman yüksekliği.");
 
+            UiLabel(grpParams, "Yükseklik", UiCol(2), UiRow[0], UiColW);
+            cmbModelHeight = UiCombo(grpParams, UiCol(2), UiShellY(0), UiColW);
+            cmbModelHeight.Items.AddRange(new object[] { "9 mm (Çift)", "8 mm (Çift)", "Paçasız 6 mm", "4.5 mm (Tek)", "4 mm (Tek)" });
+            cmbModelHeight.SelectedIndex = 0;
+            cmbModelHeight.SelectedIndexChanged += (s, e) => UpdateHeightDependentUI();
+            uiTips.SetToolTip(cmbModelHeight, "8-9 mm: 2 tablalı (Düz + Çift Şerit). Paçasız 6 mm: 6 mm yükseklik + %85 çap (2 tabla). 4-4.5 mm: Tek tablalı düz renk ve tek ortalı yazı.");
+
+            UiLabel(grpParams, "Baskı hızı", UiCol(3), UiRow[0], UiColW);
+            SegmentTrack speedTrack = new SegmentTrack { Location = new Point(UiCol(3), UiShellY(0)), Size = new Size(UiColW, UiShellH) };
+            grpParams.Controls.Add(speedTrack);
+            int halfSp = (UiColW - 6) / 2;
+            rbSpeedFast = new SegmentRadio { Text = "Hızlı", Location = new Point(3, 3), Size = new Size(halfSp, UiShellH - 6), Checked = true, Font = UiF(8.5f) };
+            rbSpeedSlow = new SegmentRadio { Text = "Yavaş", Location = new Point(3 + halfSp, 3), Size = new Size(halfSp, UiShellH - 6), Font = UiF(8.5f) };
+            speedTrack.Controls.Add(rbSpeedFast);
+            speedTrack.Controls.Add(rbSpeedSlow);
+            rbSpeedFast.CheckedChanged += (s, e) => UpdatePreviewSummary();
+            rbSpeedSlow.CheckedChanged += (s, e) => UpdatePreviewSummary();
+            uiTips.SetToolTip(rbSpeedFast, "Standart hızlar: 50 / 80 / 300 mm/s");
+            uiTips.SetToolTip(rbSpeedSlow, "Yavaş ve güvenli ilk katman: 18 / 30 / 45 mm/s");
+
+            // SATIR 1: Renk şablonu (2 sütun) ve 4-Renk Kombinasyon (2 sütun)
             UiLabel(grpParams, "Renk şablonu", UiCol(0), UiRow[1], UiSpan(2));
             cmbColorPresets = UiCombo(grpParams, UiCol(0), UiShellY(1), UiSpan(2));
-            cmbColorPresets.Items.AddRange(new object[] {
-                "Sarı / Kırmızı (Varsayılan)", "Beyaz / Siyah", "Siyah / Beyaz", "Mavi / Beyaz", "Turuncu / Siyah",
-                "Yeşil / Beyaz", "Kırmızı / Beyaz", "Yeşil / Kırmızı / Beyaz", "Altın Sarı / Siyah", "Özel Renk Seç..." });
-            cmbColorPresets.SelectedIndex = 0;
             cmbColorPresets.SelectedIndexChanged += CmbColorPresets_SelectedIndexChanged;
+            RefreshColorPresetsFromPrinterSlots(false);
 
-            UiLabel(grpParams, "Renkler", UiCol(2), UiRow[1], UiSpan(2));
-            int sx = UiCol(2);
-            btnColor1 = UiSwatch(grpParams, sx, UiShellY(1), currentColor1, "R1", BtnColor1_Click, "R1: alt gövde rengi (tıklayıp değiştirin)");
-            btnColor2 = UiSwatch(grpParams, sx + 40, UiShellY(1), currentColor2, "R2", BtnColor2_Click, "R2: üst gövde ve yazı rengi (tıklayıp değiştirin)");
-            btnColor3 = UiSwatch(grpParams, sx + 80, UiShellY(1), currentColor3, "R3", BtnColor3_Click, "R3: numara rengi (tıklayıp değiştirin)");
-            btnSwapColors = UiButton(grpParams, "Değiştir", "", ButtonKind.Secondary, UiCol(3), UiShellY(1), UiColW, UiShellH);
+            ModernButton btnQuickCombo = UiButton(grpParams, "4-Renk Kombinasyon", "", ButtonKind.Secondary, UiCol(2), UiShellY(1), UiSpan(2), UiShellH);
+            btnQuickCombo.Font = UiF(9f, true);
+            btnQuickCombo.IsFourColorBadge = true;
+            btnQuickCombo.Click += (s, e) => ShowColorCombinatorDialog();
+            uiTips.SetToolTip(btnQuickCombo, "4 renkli akıllı kombinasyon üreticisini açar (Sepete ekler).");
+
+            // SATIR 2: Düz Renkler (Çerçeveli), Çift Şerit Renkler (Çerçeveli)
+            UiLabel(grpParams, "Düz: Zemin / Yazı", UiCol(0), UiRow[2], 150);
+            pnlFlatColorBox = new DoubleBufferedPanel
+            {
+                Location = new Point(UiCol(0), UiShellY(2) - 3),
+                Size = new Size(128, UiShellH + 6),
+                BackColor = Color.FromArgb(248, 250, 252)
+            };
+            pnlFlatColorBox.Paint += (s, e) =>
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath gp = UiRound(new RectangleF(0.5f, 0.5f, pnlFlatColorBox.Width - 1.5f, pnlFlatColorBox.Height - 1.5f), 9f))
+                using (Pen pn = new Pen(UiField, 1f))
+                {
+                    e.Graphics.DrawPath(pn, gp);
+                }
+            };
+            grpParams.Controls.Add(pnlFlatColorBox);
+            btnColorFlatBg = UiSwatch(pnlFlatColorBox, 6, 3, flatBgColor, "Z", BtnColorFlatBg_Click, "Düz Klips Zemin Rengi (Tabla 1)");
+            btnColorFlatText = UiSwatch(pnlFlatColorBox, 46, 3, flatTextColor, "Y", BtnColorFlatText_Click, "Düz Klips Yazı Rengi (Tabla 1)");
+            btnSwapFlatColors = UiButton(pnlFlatColorBox, "", "", ButtonKind.Secondary, 86, 3, UiShellH, UiShellH);
+            btnSwapFlatColors.Click += (s, e) => SetColors(flatTextColor, flatBgColor, dualBotColor, dualTopColor, dualTextColor, true);
+            uiTips.SetToolTip(btnSwapFlatColors, "Düz klips zemin ve yazı renklerini yer değiştirir.");
+
+            int dualStartX = UiCol(0) + 148;
+            lblDualColors = UiLabel(grpParams, "Çift: Alt / Üst / Yazı", dualStartX, UiRow[2], 200);
+            pnlDualColorBox = new DoubleBufferedPanel
+            {
+                Location = new Point(dualStartX, UiShellY(2) - 3),
+                Size = new Size(168, UiShellH + 6),
+                BackColor = Color.FromArgb(248, 250, 252)
+            };
+            pnlDualColorBox.Paint += (s, e) =>
+            {
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                using (GraphicsPath gp = UiRound(new RectangleF(0.5f, 0.5f, pnlDualColorBox.Width - 1.5f, pnlDualColorBox.Height - 1.5f), 9f))
+                using (Pen pn = new Pen(UiField, 1f))
+                {
+                    e.Graphics.DrawPath(pn, gp);
+                }
+            };
+            grpParams.Controls.Add(pnlDualColorBox);
+            btnColorDualBot = UiSwatch(pnlDualColorBox, 6, 3, dualBotColor, "A", BtnColorDualBot_Click, "Çift Renk Alt Şerit Rengi (Tabla 2)");
+            btnColorDualTop = UiSwatch(pnlDualColorBox, 46, 3, dualTopColor, "Ü", BtnColorDualTop_Click, "Çift Renk Üst Şerit Rengi (Tabla 2)");
+            btnColorDualText = UiSwatch(pnlDualColorBox, 86, 3, Color.FromArgb(241, 245, 249), "Ç", BtnColorDualText_Click, "Çift Renkli Klips Yazı Rengi (Varsayılan: Çapraz / İsterseniz 3. renk seçin)");
+            btnSwapColors = UiButton(pnlDualColorBox, "", "", ButtonKind.Secondary, 126, 3, UiShellH, UiShellH);
             btnSwapColors.Click += BtnSwapColors_Click;
-            uiTips.SetToolTip(btnSwapColors, "R1 ve R2 renklerini yer değiştirir.");
-
-            UiLabel(grpParams, "Şablon dosyası (.3mf.bak)", UiCol(0), UiRow[2], UiSpan(3));
-            txtBakPath = UiTextBox(grpParams, UiCol(0), UiShellY(2), UiSpan(3), UiShellH, 8.75f);
-            txtBakPath.Text = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
-            btnBrowseBak = UiButton(grpParams, "Gözat", "", ButtonKind.Secondary, UiCol(3), UiShellY(2), UiColW, UiShellH);
-            btnBrowseBak.Click += BtnBrowseBak_Click;
+            uiTips.SetToolTip(btnSwapColors, "Çift şerit renklerini (Alt ve Üst) yer değiştirir.");
 
             // ==========================================
             // İŞLEM GÜNLÜĞÜ: sağda açılan panel, pencere genişler ve içerik yerinde kalır
@@ -8735,8 +8469,156 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             this.KeyPreview = true;
             this.KeyDown += (s, e) =>
             {
-                if (e.KeyCode == Keys.Escape && logDrawerOpen) { SetLogDrawer(false); e.Handled = true; }
+                if (e.KeyCode == Keys.Escape && (logDrawerOpen || basketDrawerOpen)) { SetLogDrawer(false); SetBasketDrawer(false); e.Handled = true; }
             };
+
+            // ==========================================
+            // BASKI SEPETİ ÇEKMECESİ (sağda açılan panel)
+            // ==========================================
+            basketDrawer = new DrawerPanel { Bounds = new Rectangle(clientW, headerH, BasketDrawerW, drawerH), Visible = false };
+            this.Controls.Add(basketDrawer);
+
+            Label lblBasketTitle = new Label
+            {
+                Text = "Baskı Sepeti",
+                Location = new Point(UiMargin, 20),
+                AutoSize = true,
+                Font = UiF(11f, true),
+                ForeColor = UiText,
+                BackColor = UiCard,
+                UseMnemonic = false
+            };
+            basketDrawer.Controls.Add(lblBasketTitle);
+
+            ModernButton btnBasketClose = UiButton(basketDrawer, "", "\uE711", ButtonKind.Ghost, BasketDrawerW - UiMargin - 32, 16, 32, 32);
+            btnBasketClose.Click += (s, e) => SetBasketDrawer(false);
+            ModernButton btnBasketClear = UiButton(basketDrawer, "", "\uE74D", ButtonKind.Ghost, BasketDrawerW - UiMargin - 68, 16, 32, 32);
+            btnBasketClear.Click += (s, e) => { basketItems.Clear(); RefreshBasketUi(); };
+            uiTips.SetToolTip(btnBasketClear, "Sepeti temizle");
+
+            int halfW = (BasketDrawerW - 2 * UiMargin - 6) / 2;
+            ModernButton btnCombinator = UiButton(basketDrawer, "4-Renk Kombin", "", ButtonKind.Secondary, UiMargin, 54, halfW, 34);
+            btnCombinator.IsFourColorBadge = true;
+            btnCombinator.Click += (s, e) => ShowColorCombinatorDialog();
+            ModernButton btnBasketAdd3mf = UiButton(basketDrawer, "+ .3mf Ekle", "", ButtonKind.Secondary, UiMargin + halfW + 6, 54, BasketDrawerW - 2 * UiMargin - halfW - 6, 34);
+            btnBasketAdd3mf.Click += BtnBasketAdd3mf_Click;
+            uiTips.SetToolTip(btnBasketAdd3mf, "Bir veya daha fazla .3mf dosyasındaki tüm klipsleri mevcut sepete ekler.");
+
+            lstBasket = new ListBox
+            {
+                Location = new Point(UiMargin, 96),
+                Size = new Size(BasketDrawerW - 2 * UiMargin, drawerH - 220),
+                Font = UiF(8.75f),
+                BackColor = Color.FromArgb(248, 250, 252),
+                ForeColor = UiText,
+                BorderStyle = BorderStyle.FixedSingle,
+                IntegralHeight = false,
+                DrawMode = DrawMode.OwnerDrawFixed,
+                ItemHeight = 28
+            };
+            lstBasket.DrawItem += (s, e) =>
+            {
+                if (e.Index < 0 || e.Index >= basketItems.Count) return;
+                e.DrawBackground();
+                var it = basketItems[e.Index];
+                Color c1 = ColorTranslator.FromHtml(it.Color1Hex);
+                Color c2 = ColorTranslator.FromHtml(it.Color2Hex);
+                Color sw2 = (!it.IsTwoColorBody && it.Mode == GeneratorMode.SiraliKlips)
+                    ? ColorTranslator.FromHtml(it.Color3Hex)
+                    : c2;
+                DrawColorSwatch(e.Graphics, e.Bounds.X + 6, e.Bounds.Y + 4, 20, it.IsTwoColorBody, c1, sw2);
+                Color txtCol = (e.State & DrawItemState.Selected) != 0 ? SystemColors.HighlightText : UiText;
+                TextRenderer.DrawText(e.Graphics, it.SummaryLine(), e.Font,
+                    new Rectangle(e.Bounds.X + 32, e.Bounds.Y, e.Bounds.Width - 36, e.Bounds.Height),
+                    txtCol, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                e.DrawFocusRectangle();
+            };
+            basketDrawer.Controls.Add(lstBasket);
+
+            int bRowY = drawerH - 116;
+            bool isSyncingBasketQty = false;
+            ModernButton btnQtyMinus = UiButton(basketDrawer, "-1", "", ButtonKind.Secondary, UiMargin, bRowY, 42, 30);
+            NumericUpDown numBasketQty = new NumericUpDown
+            {
+                Location = new Point(UiMargin + 46, bRowY + 2),
+                Size = new Size(68, 26),
+                Minimum = 1,
+                Maximum = 500,
+                Value = 1,
+                Font = UiF(9.5f),
+                TextAlign = HorizontalAlignment.Center
+            };
+            basketDrawer.Controls.Add(numBasketQty);
+            ModernButton btnQtyPlus = UiButton(basketDrawer, "+1", "", ButtonKind.Secondary, UiMargin + 118, bRowY, 42, 30);
+            ModernButton btnBasketDel = UiButton(basketDrawer, "Sil", "", ButtonKind.Secondary, UiMargin + 166, bRowY, 50, 30);
+            uiTips.SetToolTip(numBasketQty, "Seçili kalemin adetini doğrudan elle yazabilirsiniz.");
+
+            lstBasket.SelectedIndexChanged += (s, e) =>
+            {
+                int idx = lstBasket.SelectedIndex;
+                if (idx >= 0 && idx < basketItems.Count)
+                {
+                    isSyncingBasketQty = true;
+                    numBasketQty.Value = Math.Max(1, Math.Min(500, basketItems[idx].Quantity));
+                    isSyncingBasketQty = false;
+                }
+            };
+            Action applyManualBasketQty = () =>
+            {
+                if (isSyncingBasketQty) return;
+                int idx = lstBasket.SelectedIndex;
+                if (idx < 0 || idx >= basketItems.Count) return;
+                int v = (int)numBasketQty.Value;
+                if (basketItems[idx].Quantity != v)
+                {
+                    isSyncingBasketQty = true;
+                    basketItems[idx].Quantity = v;
+                    RefreshBasketUi(idx);
+                    isSyncingBasketQty = false;
+                }
+            };
+            numBasketQty.ValueChanged += (s, e) => applyManualBasketQty();
+            numBasketQty.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    int parsed;
+                    if (int.TryParse(numBasketQty.Text.Trim(), out parsed))
+                        numBasketQty.Value = Math.Max(1, Math.Min(500, parsed));
+                    applyManualBasketQty();
+                }
+            };
+            numBasketQty.Leave += (s, e) => applyManualBasketQty();
+
+            btnQtyMinus.Click += (s, e) => { int idx = lstBasket.SelectedIndex; if (idx >= 0 && basketItems[idx].Quantity > 1) { basketItems[idx].Quantity--; RefreshBasketUi(idx); } };
+            btnQtyPlus.Click += (s, e) => { int idx = lstBasket.SelectedIndex; if (idx >= 0) { basketItems[idx].Quantity++; RefreshBasketUi(idx); } };
+            btnBasketDel.Click += (s, e) => { int idx = lstBasket.SelectedIndex; if (idx >= 0) { basketItems.RemoveAt(idx); RefreshBasketUi(Math.Min(idx, basketItems.Count - 1)); } };
+
+            lblBasketSummary = new Label
+            {
+                Location = new Point(UiMargin + 222, bRowY + 6),
+                Size = new Size(BasketDrawerW - 2 * UiMargin - 222, 20),
+                Font = UiF(8.5f, true),
+                ForeColor = UiMuted,
+                BackColor = UiCard,
+                TextAlign = ContentAlignment.MiddleRight,
+                Text = "0 klips"
+            };
+            basketDrawer.Controls.Add(lblBasketSummary);
+
+            int bGenW = BasketDrawerW - 2 * UiMargin - 104;
+            ModernButton btnBasket3D = UiButton(basketDrawer, "3D Önizle", "", ButtonKind.Secondary, UiMargin, drawerH - 76, 96, 46);
+            btnBasket3D.Click += (s, e) =>
+            {
+                if (basketItems.Count == 0) { MessageBox.Show("Sepet boş.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+                string bakPath = selectedBakPath;
+                if (!File.Exists(bakPath)) { MessageBox.Show("Şablon dosyası bulunamadı:\n" + bakPath, "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error); return; }
+                var snap = new List<BasketItem>(basketItems);
+                ShowProjectPreview((outP, lg) => ExecuteBasketGeneration(snap, bakPath, outP, lg), "Baskı Sepeti", () => BtnGenerateBasket_Click(this, EventArgs.Empty));
+            };
+            ModernButton btnGenerateBasket = UiButton(basketDrawer, "Sepetten Tek 3MF Oluştur", "", ButtonKind.Primary, UiMargin + 104, drawerH - 76, bGenW, 46);
+            btnGenerateBasket.Click += BtnGenerateBasket_Click;
 
             // Anlık önizleme bağlantıları
             cmbFontTop.SelectedIndexChanged += (s, e) => UpdateFontPreview();
@@ -8753,9 +8635,8 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             // Font listesini başlat
             InitFontLists(cmbFontTop, cmbFontBot, cmbSeqFont, txtFontFilter, txtSeqFontFilter, "Trebuchet MS", "Trebuchet MS");
 
-            // Son oturumdaki ayarları otomatik yükle
+            // Son oturumdaki ayarları otomatik yükle (harf boyu, aralık, dikey boy dahil korunur)
             LoadLastSettings();
-            ResetPerJobSettings();
             SetMode(currentMode);
             UpdateSeqTotal();
             UpdateFontPreview();
@@ -8788,21 +8669,279 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             return "3MF Oluştur";
         }
 
+        private List<string> ParseSeqCustomLabels()
+        {
+            return txtSeqCustom != null ? BuildCustomLabels(txtSeqCustom.Text) : new List<string>();
+        }
+
+        private void UpdateSeqPresetButtons()
+        {
+            if (btnPreset10 == null) return;
+            bool customEmpty = (txtSeqCustom == null || string.IsNullOrWhiteSpace(txtSeqCustom.Text));
+            bool customFocused = (txtSeqCustom != null && txtSeqCustom.Focused);
+            bool customActive = !customEmpty || customFocused;
+            int s = numSeqStart != null ? (int)numSeqStart.Value : 1;
+            int e = numSeqEnd != null ? (int)numSeqEnd.Value : 10;
+            bool isBase1 = !customActive && s == 1;
+            ((ModernButton)btnPreset10).Active = isBase1 && e == 10;
+            ((ModernButton)btnPreset20).Active = isBase1 && e == 20;
+            ((ModernButton)btnPreset30).Active = isBase1 && e == 30;
+            ((ModernButton)btnPreset40).Active = isBase1 && e == 40;
+            ((ModernButton)btnPreset50).Active = isBase1 && e == 50;
+            if (txtSeqCustom != null)
+            {
+                Color bg = customActive ? Color.FromArgb(219, 234, 254) : UiCard;
+                txtSeqCustom.BackColor = bg;
+                txtSeqCustom.ForeColor = customActive ? Color.FromArgb(30, 64, 175) : UiText;
+                txtSeqCustom.Font = UiF(10f, !customEmpty);
+                if (txtSeqCustom.Parent != null)
+                {
+                    txtSeqCustom.Parent.BackColor = bg;
+                    txtSeqCustom.Parent.Invalidate();
+                }
+            }
+        }
+
         private void SetSeqRange(int start, int end)
         {
+            if (txtSeqCustom != null && txtSeqCustom.Text.Length > 0) txtSeqCustom.Text = "";
             numSeqStart.Value = start;
             numSeqEnd.Value = end;
             UpdateSeqTotal();
+            UpdateSeqPresetButtons();
+        }
+
+        private double GetSelectedModelHeightMm()
+        {
+            if (cmbModelHeight == null || cmbModelHeight.SelectedItem == null) return 9.00;
+            string s = cmbModelHeight.SelectedItem.ToString();
+            if (s.IndexOf("8", StringComparison.Ordinal) >= 0) return 8.00;
+            if (s.IndexOf("6", StringComparison.Ordinal) >= 0) return 6.00;
+            if (s.IndexOf("4.5", StringComparison.Ordinal) >= 0) return 4.50;
+            if (s.IndexOf("4", StringComparison.Ordinal) >= 0) return 4.00;
+            return 9.00;
+        }
+
+        private void SetSelectedModelHeightMm(double h)
+        {
+            if (cmbModelHeight == null || cmbModelHeight.Items.Count < 5) return;
+            double nh = NormalizeModelHeightMm(h);
+            if (Math.Abs(nh - 8.00) < 0.05) cmbModelHeight.SelectedIndex = 1;
+            else if (Math.Abs(nh - 6.00) < 0.05) cmbModelHeight.SelectedIndex = 2;
+            else if (Math.Abs(nh - 4.50) < 0.05) cmbModelHeight.SelectedIndex = 3;
+            else if (Math.Abs(nh - 4.00) < 0.05) cmbModelHeight.SelectedIndex = 4;
+            else cmbModelHeight.SelectedIndex = 0;
+        }
+
+        private FilamentPaletteResult BuildCurrentUIPalette()
+        {
+            bool isDual = GetSelectedModelHeightMm() > 5.0;
+            string dualTextHex = isDualTextCross ? ColorToHex(dualBotColor) : ColorToHex(dualTextColor);
+            return BuildFilamentPalette(isDual,
+                ColorToHex(flatBgColor), ColorToHex(flatTextColor),
+                ColorToHex(dualBotColor), ColorToHex(dualTopColor), dualTextHex);
+        }
+
+        private void UpdateColorCountWarning()
+        {
+            if (lblColorCount == null) return;
+            var pal = BuildCurrentUIPalette();
+            int n = pal.Colors.Count;
+            if (pal.TooManyColors)
+            {
+                lblColorCount.Text = string.Format("{0} / 4 RENK!", n);
+                lblColorCount.ForeColor = Color.FromArgb(185, 28, 28);
+                lblColorCount.BackColor = Color.FromArgb(254, 226, 226);
+                lblColorCount.Visible = true;
+            }
+            else
+            {
+                lblColorCount.Visible = false;
+            }
+        }
+
+        private bool CheckColorLimitOrWarn()
+        {
+            var pal = BuildCurrentUIPalette();
+            if (!pal.TooManyColors) return true;
+            MessageBox.Show(
+                string.Format("Snapmaker U1 yazıcı en fazla 4 renk destekler!\nŞu anda {0} farklı renk seçili:\n{1}\n\nLütfen ortak bir renk kullanarak renk sayısını 4 veya altına düşürün.",
+                    pal.Colors.Count, string.Join(", ", pal.Colors.ToArray())),
+                "Renk Sınırı (En Fazla 4 Renk)", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return false;
+        }
+
+        private void UpdateHeightDependentUI()
+        {
+            double mh = GetSelectedModelHeightMm();
+            bool isDual = mh > 5.0;
+            bool isSeq = currentMode == GeneratorMode.SiraliKlips;
+
+            if (btnColorDualBot != null) btnColorDualBot.Enabled = isDual;
+            if (btnColorDualTop != null) btnColorDualTop.Enabled = isDual;
+            if (btnColorDualText != null) { btnColorDualText.Visible = true; btnColorDualText.Enabled = isDual; }
+            if (lblDualColors != null) lblDualColors.Text = "Çift: Alt / Üst / Yazı";
+            if (pnlDualColorBox != null)
+            {
+                pnlDualColorBox.Width = 168;
+                pnlDualColorBox.Invalidate();
+            }
+            if (btnSwapColors != null)
+            {
+                btnSwapColors.Enabled = isDual;
+                btnSwapColors.Left = 126;
+            }
+
+            if (!isSeq && grpBot != null)
+            {
+                grpBot.Enabled = isDual;
+                grpBot.Text = isDual
+                    ? (currentMode == GeneratorMode.MarkaTipi ? "Alt Yazı  ·  Seri No" : "Alt Yazı  ·  Telefon")
+                    : "Alt Yazı  ·  (Tek Satırda Devre Dışı)";
+            }
+
+            bool heightChanged = Math.Abs(mh - lastSyncedModelHeightMm) > 0.05;
+            if (numSeqHeight != null)
+            {
+                decimal maxH = (decimal)mh;
+                numSeqHeight.Maximum = maxH;
+                if (heightChanged)
+                {
+                    decimal idealSeq = (mh >= 8.5) ? 6.50m : ((mh >= 7.5) ? 5.80m : ((mh >= 5.5) ? 4.40m : ((mh >= 4.25) ? 3.30m : 2.90m)));
+                    if (idealSeq > maxH) idealSeq = maxH;
+                    numSeqHeight.Value = idealSeq;
+                }
+                else if (numSeqHeight.Value > maxH)
+                {
+                    numSeqHeight.Value = maxH;
+                }
+            }
+            if (numTextHeightTop != null && numTextHeightBot != null)
+            {
+                decimal bandMax = (decimal)(isDual ? mh * 0.5 : mh);
+                numTextHeightTop.Maximum = bandMax;
+                numTextHeightBot.Maximum = bandMax;
+                if (heightChanged)
+                {
+                    decimal idealTop = isDual
+                        ? ((mh >= 8.5) ? 3.20m : ((mh >= 7.5) ? 2.85m : 2.15m))
+                        : ((mh >= 4.25) ? 3.30m : 2.90m);
+                    decimal idealBot = isDual
+                        ? ((mh >= 8.5) ? 3.00m : ((mh >= 7.5) ? 2.65m : 2.05m))
+                        : idealTop;
+                    if (idealTop > bandMax) idealTop = bandMax;
+                    if (idealBot > bandMax) idealBot = bandMax;
+                    numTextHeightTop.Value = idealTop;
+                    numTextHeightBot.Value = idealBot;
+                }
+                else
+                {
+                    if (numTextHeightTop.Value > bandMax) numTextHeightTop.Value = bandMax;
+                    if (numTextHeightBot.Value > bandMax) numTextHeightBot.Value = bandMax;
+                }
+            }
+            lastSyncedModelHeightMm = mh;
+
+            UpdateSeqTotal();
+            UpdateColorCountWarning();
+            UpdateFontPreview();
+            UpdatePreviewSummary();
+        }
+
+        private void UpdatePreviewSummary()
+        {
+            if (lblPreviewSummary == null) return;
+            string mat = cmbMaterial != null && cmbMaterial.SelectedItem != null ? cmbMaterial.SelectedItem.ToString() : "PLA";
+            double lh = GetSelectedLayerHeight();
+            string spd = (rbSpeedSlow != null && rbSpeedSlow.Checked) ? "Yavaş" : "Hızlı";
+            bool isPetg = mat.StartsWith("PETG", StringComparison.OrdinalIgnoreCase);
+            bool noBrim = isPetg || (chkNoBrim != null && chkNoBrim.Checked);
+            double mh = GetSelectedModelHeightMm();
+            string plateTxt = (mh > 5.0) ? "2 Tabla" : "Tek Tabla";
+            lblPreviewSummary.Text = string.Format(CultureInfo.InvariantCulture,
+                "{0} · {1:0.00} mm · {2} · {3} · {4:0.#} mm ({5})",
+                mat, lh, spd, noBrim ? "Brim Kapalı" : "Brim Açık", mh, plateTxt);
+        }
+
+        private void ShowAdvancedGeometryDialog()
+        {
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Gelişmiş Geometri & Şablon";
+                dlg.ClientSize = new Size(400, 270);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.BackColor = UiCard;
+                dlg.Font = UiF(9f);
+
+                UiLabel(dlg, "Kabartma (mm)", 20, 18, 110);
+                NumericUpDown nEmb = new NumericUpDown { Location = new Point(20, 38), Size = new Size(110, 26), DecimalPlaces = 2, Increment = 0.05m, Minimum = 0.00m, Maximum = 1.00m, Value = numEmboss.Value };
+
+                UiLabel(dlg, "Gömülme (mm)", 145, 18, 110);
+                NumericUpDown nEmbd = new NumericUpDown { Location = new Point(145, 38), Size = new Size(110, 26), DecimalPlaces = 2, Increment = 0.05m, Minimum = 0.30m, Maximum = 1.00m, Value = numEmbed.Value };
+
+                UiLabel(dlg, "Sarkma Pahı (°)", 270, 18, 110);
+                NumericUpDown nChm = new NumericUpDown { Location = new Point(270, 38), Size = new Size(110, 26), DecimalPlaces = 0, Increment = 5m, Minimum = 0m, Maximum = 60m, Value = numChamfer.Value };
+
+                UiLabel(dlg, "Şablon Dosyası (.3mf.bak)", 20, 84, 360);
+                TextBox txtBak = new TextBox { Location = new Point(20, 104), Size = new Size(272, 24), ReadOnly = true, BackColor = Color.FromArgb(248, 250, 252), Text = selectedBakPath };
+                ModernButton btnPickBak = UiButton(dlg, "Gözat", "", ButtonKind.Secondary, 300, 102, 80, 28);
+                btnPickBak.Click += (s, e) =>
+                {
+                    BtnBrowseBak_Click(s, e);
+                    txtBak.Text = selectedBakPath;
+                };
+
+                ModernButton btnResetGeo = UiButton(dlg, "Varsayılanlar", "", ButtonKind.Ghost, 20, 212, 110, 36);
+                btnResetGeo.Click += (s, e) =>
+                {
+                    nEmb.Value = 0.20m;
+                    nEmbd.Value = 0.60m;
+                    nChm.Value = 0m;
+                    selectedBakPath = GetDefaultBakPath(currentMode == GeneratorMode.MarkaTipi ? "MARKA_TIPI.3mf.bak" : "BOS_KLIPS_9MM.3mf.bak");
+                    txtBak.Text = selectedBakPath;
+                };
+
+                ModernButton btnSaveGeo = UiButton(dlg, "Uygula", "", ButtonKind.Primary, 200, 212, 90, 36);
+                ModernButton btnCancelGeo = UiButton(dlg, "İptal", "", ButtonKind.Secondary, 298, 212, 82, 36);
+                btnSaveGeo.Click += (s, e) =>
+                {
+                    numEmboss.Value = nEmb.Value;
+                    numEmbed.Value = nEmbd.Value;
+                    numChamfer.Value = nChm.Value;
+                    dlg.DialogResult = DialogResult.OK;
+                    dlg.Close();
+                };
+                btnCancelGeo.Click += (s, e) => dlg.Close();
+
+                dlg.Controls.AddRange(new Control[] { nEmb, nEmbd, nChm, txtBak, btnPickBak, btnResetGeo, btnSaveGeo, btnCancelGeo });
+                dlg.AcceptButton = btnSaveGeo;
+                dlg.CancelButton = btnCancelGeo;
+                dlg.ShowDialog(this);
+            }
         }
 
         private void UpdateSeqTotal()
         {
+            UpdateSeqPresetButtons();
+            bool isDual = GetSelectedModelHeightMm() > 5.0;
+            string tablaLbl = isDual ? "2 tabla" : "Tek tabla";
+            var custom = ParseSeqCustomLabels();
+            if (custom.Count > 0)
+            {
+                lblSeqTotalCount.Text = string.Format("{0} tekil klips  ·  {1}", custom.Count, tablaLbl);
+                UpdateFontPreview();
+                return;
+            }
             int s = (int)numSeqStart.Value;
             int e = (int)numSeqEnd.Value;
             if (e < s) e = s;
             int count = (e - s + 1) + (chkIncludeGender.Checked ? 2 : 0);
-            lblSeqTotalCount.Text = string.Format("Toplam {0} klips  ·  2 tabla (düz renk ve çift renk)", count);
+            lblSeqTotalCount.Text = string.Format("Toplam {0} klips  ·  {1}", count, tablaLbl);
             UpdateFontPreview();
+            UpdatePreviewSummary();
         }
 
         public void SetMode(GeneratorMode newMode)
@@ -8819,30 +8958,29 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             grpBot.Visible = !isSeq;
             grpSeqNums.Visible = isSeq;
             grpSeqFont.Visible = isSeq;
-            if (btnColor3 != null) btnColor3.Visible = isSeq;
 
             if (isSeq)
             {
-                lblModeDesc.Text = "Numaralı klips seti (01-50), isteğe bağlı Dişi / Erkek • 2 tabla: düz renk ve çift renk";
-                txtBakPath.Text = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
+                lblModeDesc.Text = "Numaralı klips seti (01-50), isteğe bağlı Dişi / Erkek • seçili yüksekliğe göre 1 veya 2 tabla";
+                selectedBakPath = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
             }
             else if (newMode == GeneratorMode.MarkaTipi)
             {
                 grpTop.Text = "Üst Yazı  ·  Marka";
                 grpBot.Text = "Alt Yazı  ·  Seri No";
                 lblModeDesc.Text = "360° kesintisiz yuvarlak halka • dış çap ~11.25 mm, iç çap ~8.60 mm";
-                txtBakPath.Text = GetDefaultBakPath("MARKA_TIPI.3mf.bak");
+                selectedBakPath = GetDefaultBakPath("MARKA_TIPI.3mf.bak");
             }
             else
             {
                 grpTop.Text = "Üst Yazı  ·  İsim";
                 grpBot.Text = "Alt Yazı  ·  Telefon";
-                lblModeDesc.Text = "Kişiye özel, çift renkli klipsli halka • 9 mm gövde, 258° yazı yayı";
-                txtBakPath.Text = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
+                lblModeDesc.Text = "Kişiye özel klipsli halka • 4/4.5 mm tek renk veya 8/9 mm çift tabla, 258° yazı yayı";
+                selectedBakPath = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
             }
             btnGenerate.Text = GenerateButtonText();
 
-            UpdateFontPreview();
+            UpdateHeightDependentUI();
         }
 
         private void InitFontLists(ComboBox cmbTop, ComboBox cmbBot, ComboBox cmbSeq, TextBox txtSearch, TextBox txtSeqSearch, string defaultTop, string defaultBot)
@@ -8917,6 +9055,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             PopulateFonts(cmbFontBot, filter, curBot);
             if (cmbSeqFont != null) PopulateFonts(cmbSeqFont, "", curSeq);
             UpdateFontPreview();
+            UpdatePreviewSummary();
         }
 
         private void PopulateFonts(ComboBox cmb, string filter, string selectedFont)
@@ -8959,102 +9098,248 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             return FontManager.CreateFont(fontName, size, FontStyle.Bold);
         }
 
+        private void RefreshColorPresetsFromPrinterSlots(bool keepCustomSelection = true)
+        {
+            if (cmbColorPresets == null) return;
+            bool[] checks; Color[] colors; string[] names;
+            LoadPrinterSlotsData(out checks, out colors, out names);
+            isUpdatingColorPresets = true;
+            try
+            {
+                cmbColorPresets.Items.Clear();
+                colorPresetColors.Clear();
+                for (int i = 0; i < 4; i++)
+                {
+                    for (int j = 0; j < 4; j++)
+                    {
+                        if (i == j) continue;
+                        string n1 = string.IsNullOrWhiteSpace(names[i]) ? ("Slot " + (i + 1)) : names[i].Trim();
+                        string n2 = string.IsNullOrWhiteSpace(names[j]) ? ("Slot " + (j + 1)) : names[j].Trim();
+                        cmbColorPresets.Items.Add(string.Format("{0}-{1} · Çapraz [{2}-{3}]", n1, n2, i + 1, j + 1));
+                        colorPresetColors.Add(new Color[] { colors[i], colors[j], colors[i], colors[j], colors[j] });
+                    }
+                }
+                cmbColorPresets.Items.Add("Özel Renk Seç...");
+                cmbColorPresets.SelectedIndex = keepCustomSelection ? (cmbColorPresets.Items.Count - 1) : 0;
+            }
+            finally { isUpdatingColorPresets = false; }
+        }
+
         private void CmbColorPresets_SelectedIndexChanged(object sender, EventArgs e)
         {
-            switch (cmbColorPresets.SelectedIndex)
+            if (isUpdatingColorPresets || cmbColorPresets == null) return;
+            int idx = cmbColorPresets.SelectedIndex;
+            if (idx >= 0 && idx < colorPresetColors.Count)
             {
-                case 0: // Sarı / Kırmızı / Siyah (Varsayılan)
-                    SetColors(Color.FromArgb(234, 179, 8), Color.FromArgb(220, 38, 38), Color.FromArgb(24, 24, 27));
-                    break;
-                case 1: // Beyaz / Siyah / Kırmızı
-                    SetColors(Color.FromArgb(248, 250, 252), Color.FromArgb(24, 24, 27), Color.FromArgb(220, 38, 38));
-                    break;
-                case 2: // Siyah / Beyaz / Sarı
-                    SetColors(Color.FromArgb(24, 24, 27), Color.FromArgb(248, 250, 252), Color.FromArgb(234, 179, 8));
-                    break;
-                case 3: // Mavi / Beyaz / Kırmızı
-                    SetColors(Color.FromArgb(37, 99, 235), Color.FromArgb(248, 250, 252), Color.FromArgb(220, 38, 38));
-                    break;
-                case 4: // Turuncu / Siyah / Beyaz
-                    SetColors(Color.FromArgb(234, 88, 12), Color.FromArgb(24, 24, 27), Color.FromArgb(248, 250, 252));
-                    break;
-                case 5: // Yeşil / Beyaz / Siyah
-                    SetColors(Color.FromArgb(22, 163, 74), Color.FromArgb(248, 250, 252), Color.FromArgb(24, 24, 27));
-                    break;
-                case 6: // Kırmızı / Beyaz / Siyah
-                    SetColors(Color.FromArgb(220, 38, 38), Color.FromArgb(248, 250, 252), Color.FromArgb(24, 24, 27));
-                    break;
-                case 7: // Yeşil / Kırmızı / Beyaz
-                    SetColors(Color.FromArgb(22, 163, 74), Color.FromArgb(220, 38, 38), Color.FromArgb(248, 250, 252));
-                    break;
-                case 8: // Altın Sarı / Siyah / Beyaz
-                    SetColors(Color.FromArgb(234, 179, 8), Color.FromArgb(24, 24, 27), Color.FromArgb(248, 250, 252));
-                    break;
+                Color[] c = colorPresetColors[idx];
+                isDualTextCross = true;
+                SetColors(c[0], c[1], c[2], c[3], c[4]);
             }
         }
 
-        private void SetColors(Color c1, Color c2, Color c3, bool updateComboToCustom = false)
+        private void SetColors(Color flatBg, Color flatText, Color dualBot, Color dualTop, Color dualText, bool updateComboToCustom = false)
         {
-            currentColor1 = c1;
-            currentColor2 = c2;
-            currentColor3 = c3;
-            if (btnColor1 != null) btnColor1.BackColor = c1;
-            if (btnColor2 != null) btnColor2.BackColor = c2;
-            if (btnColor3 != null) btnColor3.BackColor = c3;
+            flatBgColor = flatBg;
+            flatTextColor = flatText;
+            dualBotColor = dualBot;
+            dualTopColor = dualTop;
+            dualTextColor = dualText;
+            if (btnColorFlatBg != null) btnColorFlatBg.BackColor = flatBg;
+            if (btnColorFlatText != null) btnColorFlatText.BackColor = flatText;
+            if (btnColorDualBot != null) btnColorDualBot.BackColor = dualBot;
+            if (btnColorDualTop != null) btnColorDualTop.BackColor = dualTop;
+            if (btnColorDualText != null)
+            {
+                btnColorDualText.Caption = isDualTextCross ? "Ç" : "Y";
+                btnColorDualText.BackColor = isDualTextCross ? Color.FromArgb(241, 245, 249) : dualText;
+            }
             if (updateComboToCustom && cmbColorPresets != null)
             {
                 cmbColorPresets.SelectedIndex = cmbColorPresets.Items.Count - 1;
             }
+            UpdateColorCountWarning();
             UpdateFontPreview();
+            UpdatePreviewSummary();
         }
 
-        private void SetColors(Color c1, Color c2, bool updateComboToCustom = false)
+        private bool PickColorFromPrinterSlots(Color currentColor, string title, out Color picked, bool allowCross = false, Action onCross = null)
         {
-            SetColors(c1, c2, currentColor3, updateComboToCustom);
-        }
+            picked = currentColor;
+            bool[] checks;
+            Color[] slotCols;
+            string[] slotNames;
+            LoadPrinterSlotsData(out checks, out slotCols, out slotNames);
 
-        private void BtnColor3_Click(object sender, EventArgs e)
-        {
-            using (ColorDialog cd = new ColorDialog())
+            using (Form dlg = new Form())
             {
-                cd.Color = currentColor3;
-                cd.FullOpen = true;
-                if (cd.ShowDialog() == DialogResult.OK)
+                dlg.Text = title;
+                dlg.ClientSize = new Size(allowCross ? 419 : 340, 178);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false;
+                dlg.MinimizeBox = false;
+                dlg.BackColor = UiCard;
+                dlg.Font = UiF(9f);
+
+                Label lbl = new Label
                 {
-                    SetColors(currentColor1, currentColor2, cd.Color, true);
+                    Text = "Yazıcı Slotları (E1–E4) — Takılı renklerden seçin:",
+                    Location = new Point(16, 14),
+                    Size = new Size(dlg.ClientSize.Width - 32, 20),
+                    Font = UiF(8.75f, true),
+                    ForeColor = UiTextSoft
+                };
+                dlg.Controls.Add(lbl);
+
+                Color resultColor = currentColor;
+                bool ok = false;
+                string curHex = ColorToHex(currentColor);
+
+                for (int i = 0; i < 4; i++)
+                {
+                    int idx = i;
+                    int x = 16 + i * 79;
+                    Color sc = slotCols[i];
+                    bool isCur = !(allowCross && isDualTextCross) && string.Equals(ColorToHex(sc), curHex, StringComparison.OrdinalIgnoreCase);
+
+                    Panel card = new Panel
+                    {
+                        Location = new Point(x, 42),
+                        Size = new Size(71, 74),
+                        BackColor = isCur ? UiAccentSoft : Color.FromArgb(248, 250, 252),
+                        Cursor = Cursors.Hand
+                    };
+                    card.Paint += (s, e) =>
+                    {
+                        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                        using (Pen p = new Pen(isCur ? UiAccent : UiField, isCur ? 2f : 1f))
+                            e.Graphics.DrawRectangle(p, 0, 0, card.Width - 1, card.Height - 1);
+                        using (Brush b = new SolidBrush(sc))
+                            e.Graphics.FillRectangle(b, 12, 8, 47, 30);
+                        using (Pen bp = new Pen(Color.FromArgb(140, 100, 116, 139), 1f))
+                            e.Graphics.DrawRectangle(bp, 12, 8, 47, 30);
+                        string cap = string.Format("E{0}", idx + 1);
+                        Color fg = (RelLuminance(sc) > 0.45) ? Color.FromArgb(15, 23, 42) : Color.White;
+                        TextRenderer.DrawText(e.Graphics, cap, UiF(8.5f, true), new Rectangle(12, 8, 47, 30), fg,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                        string nm = string.IsNullOrEmpty(slotNames[idx]) ? ColorToHex(sc) : slotNames[idx];
+                        TextRenderer.DrawText(e.Graphics, nm, UiF(8f, isCur), new Rectangle(3, 43, card.Width - 6, 26), UiText,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    };
+                    card.Click += (s, e) =>
+                    {
+                        resultColor = sc;
+                        ok = true;
+                        dlg.DialogResult = DialogResult.OK;
+                        dlg.Close();
+                    };
+                    dlg.Controls.Add(card);
                 }
+
+                if (allowCross)
+                {
+                    int cx = 16 + 4 * 79;
+                    Panel crossCard = new Panel
+                    {
+                        Location = new Point(cx, 42),
+                        Size = new Size(71, 74),
+                        BackColor = isDualTextCross ? UiAccentSoft : Color.FromArgb(248, 250, 252),
+                        Cursor = Cursors.Hand
+                    };
+                    crossCard.Paint += (s, e) =>
+                    {
+                        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                        using (Pen p = new Pen(isDualTextCross ? UiAccent : UiField, isDualTextCross ? 2f : 1f))
+                            e.Graphics.DrawRectangle(p, 0, 0, crossCard.Width - 1, crossCard.Height - 1);
+                        using (Brush b1 = new SolidBrush(dualTopColor)) e.Graphics.FillRectangle(b1, 12, 8, 24, 30);
+                        using (Brush b2 = new SolidBrush(dualBotColor)) e.Graphics.FillRectangle(b2, 36, 8, 23, 30);
+                        using (Pen bp = new Pen(Color.FromArgb(140, 100, 116, 139), 1f)) e.Graphics.DrawRectangle(bp, 12, 8, 47, 30);
+                        TextRenderer.DrawText(e.Graphics, "Çapraz", UiF(8f, isDualTextCross), new Rectangle(3, 43, crossCard.Width - 6, 26), UiText,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+                    };
+                    crossCard.Click += (s, e) =>
+                    {
+                        if (onCross != null) onCross();
+                        dlg.DialogResult = DialogResult.Cancel;
+                        dlg.Close();
+                    };
+                    dlg.Controls.Add(crossCard);
+                }
+
+                ModernButton btnCustom = UiButton(dlg, "Özel Renk Seç...", "", ButtonKind.Secondary, 16, 130, 132, 32);
+                btnCustom.Font = UiF(8.5f);
+                btnCustom.Click += (s, e) =>
+                {
+                    using (ColorDialog cd = new ColorDialog { Color = currentColor, FullOpen = true })
+                    {
+                        if (cd.ShowDialog(dlg) == DialogResult.OK)
+                        {
+                            resultColor = cd.Color;
+                            ok = true;
+                            dlg.DialogResult = DialogResult.OK;
+                            dlg.Close();
+                        }
+                    }
+                };
+
+                ModernButton btnCancel = UiButton(dlg, "İptal", "", ButtonKind.Ghost, dlg.ClientSize.Width - 96, 130, 80, 32);
+                btnCancel.Click += (s, e) => dlg.Close();
+                dlg.CancelButton = btnCancel;
+
+                dlg.ShowDialog(this);
+                if (ok) { picked = resultColor; return true; }
+                return false;
             }
         }
 
-        private void BtnColor1_Click(object sender, EventArgs e)
+        private void BtnColorFlatBg_Click(object sender, EventArgs e)
         {
-            using (ColorDialog cd = new ColorDialog())
-            {
-                cd.Color = currentColor1;
-                cd.FullOpen = true;
-                if (cd.ShowDialog() == DialogResult.OK)
-                {
-                    SetColors(cd.Color, currentColor2, true);
-                }
-            }
+            Color c;
+            if (PickColorFromPrinterSlots(flatBgColor, "Düz Klips Zemin Rengi", out c))
+                SetColors(c, flatTextColor, dualBotColor, dualTopColor, dualTextColor, true);
         }
 
-        private void BtnColor2_Click(object sender, EventArgs e)
+        private void BtnColorFlatText_Click(object sender, EventArgs e)
         {
-            using (ColorDialog cd = new ColorDialog())
+            Color c;
+            if (PickColorFromPrinterSlots(flatTextColor, "Düz Klips Yazı Rengi", out c))
+                SetColors(flatBgColor, c, dualBotColor, dualTopColor, dualTextColor, true);
+        }
+
+        private void BtnColorDualBot_Click(object sender, EventArgs e)
+        {
+            Color c;
+            if (PickColorFromPrinterSlots(dualBotColor, "Çift Renk Alt Şerit Rengi", out c))
+                SetColors(flatBgColor, flatTextColor, c, dualTopColor, dualTextColor, true);
+        }
+
+        private void BtnColorDualTop_Click(object sender, EventArgs e)
+        {
+            Color c;
+            if (PickColorFromPrinterSlots(dualTopColor, "Çift Renk Üst Şerit Rengi", out c))
+                SetColors(flatBgColor, flatTextColor, dualBotColor, c, dualTextColor, true);
+        }
+
+        private void BtnColorDualText_Click(object sender, EventArgs e)
+        {
+            Color c;
+            if (PickColorFromPrinterSlots(dualTextColor, "Çift Renkli Klips Yazı Rengi", out c, currentMode != GeneratorMode.SiraliKlips, () =>
             {
-                cd.Color = currentColor2;
-                cd.FullOpen = true;
-                if (cd.ShowDialog() == DialogResult.OK)
-                {
-                    SetColors(currentColor1, cd.Color, true);
-                }
+                isDualTextCross = true;
+                if (btnColorDualText != null) { btnColorDualText.Caption = "Ç"; btnColorDualText.BackColor = Color.FromArgb(241, 245, 249); btnColorDualText.Invalidate(); }
+                UpdateColorCountWarning();
+                UpdateFontPreview();
+            }))
+            {
+                isDualTextCross = false;
+                if (btnColorDualText != null) btnColorDualText.Caption = "Y";
+                SetColors(flatBgColor, flatTextColor, dualBotColor, dualTopColor, c, true);
             }
         }
 
         private void BtnSwapColors_Click(object sender, EventArgs e)
         {
-            SetColors(currentColor2, currentColor1, true);
+            SetColors(flatBgColor, flatTextColor, dualTopColor, dualBotColor, dualTextColor, true);
         }
 
         private static string ColorToHex(Color c)
@@ -9070,133 +9355,230 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
             int w = pnlFontPreview.ClientSize.Width;
             int h = pnlFontPreview.ClientSize.Height;
-            int gap = 6;
             g.Clear(UiCard);
             GraphicsPath previewClip = UiRound(new RectangleF(0, 0, w, h), 10f);
             g.SetClip(previewClip);
-            int halfH = (h - gap) / 2;
 
-            const double bandHeightMm = 4.50;
-            bool spread = chkAutoSpread != null && chkAutoSpread.Checked;
-            double spanMm = currentMode == GeneratorMode.MarkaTipi ? SafeSpanMarkaMm : SafeSpanIsimliMm;
+            double modelH = GetSelectedModelHeightMm();
+            bool isDualPlate = modelH > 5.0;
+            int plateGap = 10;
+            int stripeGap = 2; // Çift renk şeritleri arasındaki ince görsel ayrım
+
+            double safeSpanMm = (currentMode == GeneratorMode.MarkaTipi)
+                ? (5.625 * (310.0 * Math.PI / 180.0))
+                : (6.0369 * (275.0 * Math.PI / 180.0));
+
+            Rectangle t1Rect, t2Rect;
+            int dualBandPx = 0;
+            if (isDualPlate)
+            {
+                // Her iki tablada tüm şerit yükseklikleri birebir eşit (bandPx) olsun ki taşma ve harf boyu iki tablada %100 aynı görünsün
+                dualBandPx = Math.Max(24, (h - plateGap - stripeGap) / 4);
+                int t1H = 2 * dualBandPx;
+                int t2H = 2 * dualBandPx + stripeGap;
+                int startY = Math.Max(0, (h - (t1H + plateGap + t2H)) / 2);
+                t1Rect = new Rectangle(0, startY, w, t1H);
+                t2Rect = new Rectangle(0, startY + t1H + plateGap, w, t2H);
+            }
+            else
+            {
+                double pxPerMm = (w - 16.0) / safeSpanMm;
+                int singleH = Math.Min(h - 12, Math.Max(56, (int)Math.Round(modelH * pxPerMm * 1.25)));
+                int topY = Math.Max(0, (h - singleH) / 2);
+                t1Rect = new Rectangle(0, topY, w, singleH);
+                t2Rect = Rectangle.Empty;
+            }
 
             if (currentMode == GeneratorMode.SiraliKlips)
             {
-                // SIRALI KLİPS ÖNİZLEMESİ (Tabla 1 ve Tabla 2 Örnekleri)
-                // Gerçek klips toplam 9.00 mm yüksekliktedir. Numara tam ortadaki (Z=4.5mm) birleşim hattında yer alır.
-                const double klipsHeightMm = 9.00;
                 string seqFont = cmbSeqFont != null && cmbSeqFont.SelectedItem != null ? cmbSeqFont.SelectedItem.ToString() : "Trebuchet MS";
-                double seqH = numSeqHeight != null ? (double)numSeqHeight.Value : 4.20;
+                double seqH = numSeqHeight != null ? (double)numSeqHeight.Value : 3.80;
                 double seqStr = numSeqStretch != null ? (double)numSeqStretch.Value / 100.0 : 1.0;
                 double seqG = numSeqGap != null ? (double)numSeqGap.Value : 0.00;
                 double seqW = numSeqWidth != null ? (double)numSeqWidth.Value : 0.00;
+                bool autoSpread = (chkAutoSpreadSeq != null && chkAutoSpreadSeq.Checked);
+                var _prevCust = ParseSeqCustomLabels();
+                string sampleNum = _prevCust.Count > 0 ? _prevCust[0] : (numSeqStart != null ? ((int)numSeqStart.Value).ToString("D2") : "01");
+                string stretchBadge = Math.Abs(seqStr - 1.0) > 0.01 ? string.Format("  ·  %{0:0}", seqStr * 100.0) : "";
 
-                string sampleNum = numSeqStart != null ? ((int)numSeqStart.Value).ToString("D2") : "01";
+                float seqSafePx = (float)(safeSpanMm * (t1Rect.Height / modelH));
+                int seqSafeLeft = Math.Max(8, (int)Math.Round((w - seqSafePx) * 0.5));
+                int seqSafeRight = Math.Min(w - 8, (int)Math.Round((w + seqSafePx) * 0.5));
 
-                // 1. Tabla 1 (Düz Renk Gövde [R1], Yazı [R3] • 9.00 mm Klips)
-                Rectangle t1Rect = new Rectangle(0, 0, w, halfH);
-                using (Brush bg = new SolidBrush(currentColor1))
-                using (Brush txt = new SolidBrush(currentColor3))
-                using (Pen borderPen = new Pen(Color.FromArgb(80, 255, 255, 255), 1))
+                using (Brush lockShade = new SolidBrush(Color.FromArgb(52, 15, 23, 42)))
+                using (Pen borderPen = new Pen(Color.FromArgb(100, 15, 23, 42), 1))
+                using (Pen lockPenDark = new Pen(Color.FromArgb(150, 15, 23, 42), 1) { DashStyle = DashStyle.Dash })
+                using (Pen lockPenLight = new Pen(Color.FromArgb(150, 255, 255, 255), 1) { DashStyle = DashStyle.Dot })
                 {
-                    g.FillRectangle(bg, t1Rect);
-                    g.DrawRectangle(borderPen, t1Rect.X, t1Rect.Y, t1Rect.Width - 1, t1Rect.Height - 1);
-                    string stretchBadge = Math.Abs(seqStr - 1.0) > 0.01 ? string.Format("  ·  %{0:0}", seqStr * 100.0) : "";
-                    DrawScaledProportionalText(g, sampleNum, seqFont, txt, t1Rect, seqH, klipsHeightMm, seqW, seqG, seqStr, false, SafeSpanIsimliMm, spread);
-                    DrawBadge(g, "TABLA 1  ·  DÜZ RENK" + stretchBadge, t1Rect.X + 6, t1Rect.Y + 5, currentColor3);
-                }
+                    // Tabla 1: Düz gövde (sıfır boşluk)
+                    using (Brush bg = new SolidBrush(flatBgColor))
+                    using (Brush txt = new SolidBrush(flatTextColor))
+                    {
+                        g.FillRectangle(bg, t1Rect);
+                        if (seqSafeLeft > 2) g.FillRectangle(lockShade, t1Rect.Left, t1Rect.Top, seqSafeLeft - t1Rect.Left, t1Rect.Height);
+                        if (seqSafeRight < t1Rect.Right - 2) g.FillRectangle(lockShade, seqSafeRight, t1Rect.Top, t1Rect.Right - seqSafeRight, t1Rect.Height);
+                        g.DrawRectangle(borderPen, t1Rect.X, t1Rect.Y, t1Rect.Width - 1, t1Rect.Height - 1);
+                        g.DrawLine(lockPenDark, seqSafeLeft, t1Rect.Top + 1, seqSafeLeft, t1Rect.Bottom - 1);
+                        g.DrawLine(lockPenLight, seqSafeLeft + 1, t1Rect.Top + 1, seqSafeLeft + 1, t1Rect.Bottom - 1);
+                        g.DrawLine(lockPenDark, seqSafeRight, t1Rect.Top + 1, seqSafeRight, t1Rect.Bottom - 1);
+                        g.DrawLine(lockPenLight, seqSafeRight - 1, t1Rect.Top + 1, seqSafeRight - 1, t1Rect.Bottom - 1);
+                        DrawScaledProportionalText(g, sampleNum, seqFont, txt, t1Rect, seqH, modelH, seqW, seqG, seqStr, true, safeSpanMm, autoSpread);
+                        DrawBadge(g, (isDualPlate ? "TABLA 1  ·  DÜZ" : string.Format(CultureInfo.InvariantCulture, "TEK TABLA  ·  {0:0.##} mm", modelH)) + stretchBadge, t1Rect.X + 6, t1Rect.Y + 5, flatTextColor);
+                        if (!isDualPlate) DrawBadge(g, "KİLİT", 6, t1Rect.Bottom - 20, Color.White);
+                    }
 
-                // 2. Tabla 2 (Çift Renk Gövde: Üst [R2], Alt [R1], Yazı [R3] • 9.00 mm Klips)
-                Rectangle t2Rect = new Rectangle(0, halfH + gap, w, halfH);
-                int t2SplitY = t2Rect.Y + t2Rect.Height / 2;
-                Rectangle t2UpperRect = new Rectangle(t2Rect.X, t2Rect.Y, t2Rect.Width, t2Rect.Height / 2);
-                Rectangle t2LowerRect = new Rectangle(t2Rect.X, t2SplitY, t2Rect.Width, t2Rect.Height - t2Rect.Height / 2);
+                    // Tabla 2: Çift Şerit (Üst/Alt şerit arasında stripeGap boşluğu; yazı kutusu t1Rect yüksekliğiyle eş)
+                    if (isDualPlate)
+                    {
+                        Rectangle t2UpperRect = new Rectangle(t2Rect.X, t2Rect.Y, t2Rect.Width, dualBandPx);
+                        Rectangle t2LowerRect = new Rectangle(t2Rect.X, t2Rect.Y + dualBandPx + stripeGap, t2Rect.Width, dualBandPx);
+                        Rectangle t2TextRect = new Rectangle(t2Rect.X, t2Rect.Y + stripeGap / 2, t2Rect.Width, t1Rect.Height);
+                        using (Brush bgUpper = new SolidBrush(dualTopColor))
+                        using (Brush bgLower = new SolidBrush(dualBotColor))
+                        using (Brush txt = new SolidBrush(dualTextColor))
+                        {
+                            g.FillRectangle(bgUpper, t2UpperRect);
+                            g.FillRectangle(bgLower, t2LowerRect);
+                            if (seqSafeLeft > 2)
+                            {
+                                g.FillRectangle(lockShade, t2UpperRect.Left, t2UpperRect.Top, seqSafeLeft - t2UpperRect.Left, t2UpperRect.Height);
+                                g.FillRectangle(lockShade, t2LowerRect.Left, t2LowerRect.Top, seqSafeLeft - t2LowerRect.Left, t2LowerRect.Height);
+                            }
+                            if (seqSafeRight < t2Rect.Right - 2)
+                            {
+                                g.FillRectangle(lockShade, seqSafeRight, t2UpperRect.Top, t2UpperRect.Right - seqSafeRight, t2UpperRect.Height);
+                                g.FillRectangle(lockShade, seqSafeRight, t2LowerRect.Top, t2LowerRect.Right - seqSafeRight, t2LowerRect.Height);
+                            }
+                            g.DrawRectangle(borderPen, t2UpperRect.X, t2UpperRect.Y, t2UpperRect.Width - 1, t2UpperRect.Height - 1);
+                            g.DrawRectangle(borderPen, t2LowerRect.X, t2LowerRect.Y, t2LowerRect.Width - 1, t2LowerRect.Height - 1);
+                            g.DrawLine(lockPenDark, seqSafeLeft, t2Rect.Top + 1, seqSafeLeft, t2Rect.Bottom - 1);
+                            g.DrawLine(lockPenLight, seqSafeLeft + 1, t2Rect.Top + 1, seqSafeLeft + 1, t2Rect.Bottom - 1);
+                            g.DrawLine(lockPenDark, seqSafeRight, t2Rect.Top + 1, seqSafeRight, t2Rect.Bottom - 1);
+                            g.DrawLine(lockPenLight, seqSafeRight - 1, t2Rect.Top + 1, seqSafeRight - 1, t2Rect.Bottom - 1);
 
-                using (Brush bgUpper = new SolidBrush(currentColor2))
-                using (Brush bgLower = new SolidBrush(currentColor1))
-                using (Brush txt = new SolidBrush(currentColor3))
-                using (Pen borderPen = new Pen(Color.FromArgb(100, 0, 0, 0), 1))
-                using (Pen seamPen = new Pen(Color.FromArgb(160, 0, 0, 0), 1))
-                {
-                    // Üst yarı (4.5 - 9.0 mm): Renk 2 (Örn: Yeşil / Kırmızı)
-                    g.FillRectangle(bgUpper, t2UpperRect);
-                    // Alt yarı (0.0 - 4.5 mm): Renk 1 (Örn: Yeşil / Kırmızı)
-                    g.FillRectangle(bgLower, t2LowerRect);
-                    // Orta birleşim çizgisi (Z = 4.5 mm dikiş hattı)
-                    g.DrawLine(seamPen, t2Rect.Left, t2SplitY, t2Rect.Right, t2SplitY);
-                    g.DrawRectangle(borderPen, t2Rect.X, t2Rect.Y, t2Rect.Width - 1, t2Rect.Height - 1);
-
-                    string stretchBadge = Math.Abs(seqStr - 1.0) > 0.01 ? string.Format("  ·  %{0:0}", seqStr * 100.0) : "";
-                    DrawScaledProportionalText(g, sampleNum, seqFont, txt, t2Rect, seqH, klipsHeightMm, seqW, seqG, seqStr, false, SafeSpanIsimliMm, spread);
-                    DrawBadge(g, "TABLA 2  ·  ÇİFT RENK" + stretchBadge, t2Rect.X + 6, t2Rect.Y + 5, currentColor3);
+                            DrawScaledProportionalText(g, sampleNum, seqFont, txt, t2TextRect, seqH, modelH, seqW, seqG, seqStr, true, safeSpanMm, autoSpread);
+                            DrawBadge(g, "TABLA 2  ·  ÇİFT ŞERİT" + stretchBadge, t2Rect.X + 6, t2Rect.Y + 5, dualTextColor);
+                            DrawBadge(g, "KİLİT", 6, t2Rect.Bottom - 20, Color.White);
+                        }
+                    }
                 }
             }
             else
             {
-                // İSİMLİ KLİPS VEYA MARKA TİPİ ÖNİZLEMESİ
-                string topStr = string.IsNullOrEmpty(txtTopText.Text) ? (currentMode == GeneratorMode.MarkaTipi ? "TK.ŞMP.2026" : "G.CIVAN") : txtTopText.Text;
-                string botStr = string.IsNullOrEmpty(txtBotText.Text) ? (currentMode == GeneratorMode.MarkaTipi ? "TR-34-1923" : "0506 938 19 49") : txtBotText.Text;
-
+                string topStr = txtTopText.Text ?? "";
+                string botStr = txtBotText.Text ?? "";
                 bool useSoftG = (chkSoftG != null && chkSoftG.Checked);
                 topStr = ProcessTextWithSoftG(topStr, useSoftG);
                 botStr = ProcessTextWithSoftG(botStr, useSoftG);
 
                 string fontTop = cmbFontTop != null && cmbFontTop.SelectedItem != null ? cmbFontTop.SelectedItem.ToString() : "Trebuchet MS";
                 string fontBot = cmbFontBot != null && cmbFontBot.SelectedItem != null ? cmbFontBot.SelectedItem.ToString() : "Trebuchet MS";
-                
                 double textHeightTop = numTextHeightTop != null ? (double)numTextHeightTop.Value : 3.40;
-                if (textHeightTop <= 0.5) textHeightTop = 3.40;
                 double textHeightBot = numTextHeightBot != null ? (double)numTextHeightBot.Value : 3.40;
-                if (textHeightBot <= 0.5) textHeightBot = 3.40;
-
                 double boldnessTop = numWidthScaleTop != null ? (double)numWidthScaleTop.Value : 0.00;
                 double boldnessBot = numWidthScaleBot != null ? (double)numWidthScaleBot.Value : 0.00;
-
                 double gapTop = numCharGapTop != null ? (double)numCharGapTop.Value : 0.00;
                 double gapBot = numCharGapBot != null ? (double)numCharGapBot.Value : 0.00;
-
                 double stretchTop = numStretchTop != null ? (double)numStretchTop.Value / 100.0 : 1.0;
                 double stretchBot = numStretchBot != null ? (double)numStretchBot.Value / 100.0 : 1.0;
+                bool autoSpreadTop = (chkAutoSpreadTop != null && chkAutoSpreadTop.Checked);
+                bool autoSpreadBot = (chkAutoSpreadBot != null && chkAutoSpreadBot.Checked);
+                double bandMm = isDualPlate ? (modelH * 0.5) : modelH;
 
+                double refBandPx = isDualPlate ? (double)dualBandPx : (double)t1Rect.Height;
+                float safeSpanPx = (float)(safeSpanMm * (refBandPx / bandMm));
+                int safeLeft = Math.Max(8, (int)Math.Round((w - safeSpanPx) * 0.5));
+                int safeRight = Math.Min(w - 8, (int)Math.Round((w + safeSpanPx) * 0.5));
 
-                // 1. Üst Bant (Gövde: Color 2, Yazı: Color 1)
-                Rectangle topRect = new Rectangle(0, 0, w, halfH);
-                using (Brush bgTop = new SolidBrush(currentColor2))
-                using (Brush textTop = new SolidBrush(currentColor1))
-                using (Pen borderPen = new Pen(Color.FromArgb(120, currentColor2.R > 40 ? currentColor2.R - 30 : 0, currentColor2.G > 40 ? currentColor2.G - 30 : 0, currentColor2.B > 40 ? currentColor2.B - 30 : 0), 1))
+                using (Brush lockShade = new SolidBrush(Color.FromArgb(40, 15, 23, 42)))
+                using (Pen borderPen = new Pen(Color.FromArgb(100, 15, 23, 42), 1))
+                using (Pen safePenDark = new Pen(Color.FromArgb(135, 15, 23, 42), 1) { DashStyle = DashStyle.Dash })
+                using (Pen safePenLight = new Pen(Color.FromArgb(135, 255, 255, 255), 1) { DashStyle = DashStyle.Dot })
                 {
-                    g.FillRectangle(bgTop, topRect);
-                    g.DrawRectangle(borderPen, topRect.X, topRect.Y, topRect.Width - 1, topRect.Height - 1);
+                    if (!isDualPlate)
+                    {
+                        using (Brush bg = new SolidBrush(flatBgColor))
+                        using (Brush txt = new SolidBrush(flatTextColor))
+                        {
+                            g.FillRectangle(bg, t1Rect);
+                            if (safeLeft > 10) g.FillRectangle(lockShade, t1Rect.Left, t1Rect.Top, safeLeft - t1Rect.Left, t1Rect.Height);
+                            if (safeRight < t1Rect.Right - 10) g.FillRectangle(lockShade, safeRight, t1Rect.Top, t1Rect.Right - safeRight, t1Rect.Height);
+                            g.DrawRectangle(borderPen, t1Rect.X, t1Rect.Y, t1Rect.Width - 1, t1Rect.Height - 1);
+                            if (safeLeft > 10 && safeRight < t1Rect.Right - 10)
+                            {
+                                g.DrawLine(safePenDark, safeLeft, t1Rect.Top + 1, safeLeft, t1Rect.Bottom - 1);
+                                g.DrawLine(safePenLight, safeLeft + 1, t1Rect.Top + 1, safeLeft + 1, t1Rect.Bottom - 1);
+                                g.DrawLine(safePenDark, safeRight, t1Rect.Top + 1, safeRight, t1Rect.Bottom - 1);
+                                g.DrawLine(safePenLight, safeRight - 1, t1Rect.Top + 1, safeRight - 1, t1Rect.Bottom - 1);
+                            }
+                            string strTop = Math.Abs(stretchTop - 1.0) > 0.01 ? string.Format("  ·  %{0:0}", stretchTop * 100.0) : "";
+                            DrawScaledProportionalText(g, topStr, fontTop, txt, t1Rect, textHeightTop, bandMm, boldnessTop, gapTop, stretchTop, useSoftG, safeSpanMm, autoSpreadTop);
+                            DrawBadge(g, string.Format(CultureInfo.InvariantCulture, "TEK TABLA  ·  {0:0.##} mm", modelH) + strTop, t1Rect.X + 6, t1Rect.Y + 4, flatTextColor);
+                        }
+                    }
+                    else
+                    {
+                        // TABLA 1: Düz gövde (üst + alt bant sıfır boşluk, her iki şerit dualBandPx)
+                        Rectangle t1Top = new Rectangle(t1Rect.X, t1Rect.Y, t1Rect.Width, dualBandPx);
+                        Rectangle t1Bot = new Rectangle(t1Rect.X, t1Rect.Y + dualBandPx, t1Rect.Width, dualBandPx);
+                        using (Brush bg = new SolidBrush(flatBgColor))
+                        using (Brush txt = new SolidBrush(flatTextColor))
+                        {
+                            g.FillRectangle(bg, t1Rect);
+                            if (safeLeft > 10) g.FillRectangle(lockShade, t1Rect.Left, t1Rect.Top, safeLeft - t1Rect.Left, t1Rect.Height);
+                            if (safeRight < t1Rect.Right - 10) g.FillRectangle(lockShade, safeRight, t1Rect.Top, t1Rect.Right - safeRight, t1Rect.Height);
+                            g.DrawRectangle(borderPen, t1Rect.X, t1Rect.Y, t1Rect.Width - 1, t1Rect.Height - 1);
+                            if (safeLeft > 10 && safeRight < t1Rect.Right - 10)
+                            {
+                                g.DrawLine(safePenDark, safeLeft, t1Rect.Top + 1, safeLeft, t1Rect.Bottom - 1);
+                                g.DrawLine(safePenLight, safeLeft + 1, t1Rect.Top + 1, safeLeft + 1, t1Rect.Bottom - 1);
+                                g.DrawLine(safePenDark, safeRight, t1Rect.Top + 1, safeRight, t1Rect.Bottom - 1);
+                                g.DrawLine(safePenLight, safeRight - 1, t1Rect.Top + 1, safeRight - 1, t1Rect.Bottom - 1);
+                            }
+                            DrawScaledProportionalText(g, topStr, fontTop, txt, t1Top, textHeightTop, bandMm, boldnessTop, gapTop, stretchTop, useSoftG, safeSpanMm, autoSpreadTop);
+                            DrawScaledProportionalText(g, botStr, fontBot, txt, t1Bot, textHeightBot, bandMm, boldnessBot, gapBot, stretchBot, useSoftG, safeSpanMm, autoSpreadBot);
+                            DrawBadge(g, "TABLA 1  ·  DÜZ", t1Rect.X + 6, t1Rect.Y + 4, flatTextColor);
+                        }
 
-                    string stretchTopStr = Math.Abs(stretchTop - 1.0) > 0.01 ? string.Format("  ·  %{0:0}", stretchTop * 100.0) : "";
-                    DrawScaledProportionalText(g, topStr, fontTop, textTop, topRect, textHeightTop, bandHeightMm, boldnessTop, gapTop, stretchTop, useSoftG, spanMm, spread);
-
-                    DrawBadge(g, "ÜST" + stretchTopStr, topRect.X + 6, topRect.Y + 5, currentColor1);
-                }
-
-                // 2. Alt Bant (Gövde: Color 1, Yazı: Color 2)
-                Rectangle botRect = new Rectangle(0, halfH + gap, w, halfH);
-                using (Brush bgBot = new SolidBrush(currentColor1))
-                using (Brush textBot = new SolidBrush(currentColor2))
-                using (Pen borderPen = new Pen(Color.FromArgb(120, currentColor1.R > 40 ? currentColor1.R - 30 : 0, currentColor1.G > 40 ? currentColor1.G - 30 : 0, currentColor1.B > 40 ? currentColor1.B - 30 : 0), 1))
-                {
-                    g.FillRectangle(bgBot, botRect);
-                    g.DrawRectangle(borderPen, botRect.X, botRect.Y, botRect.Width - 1, botRect.Height - 1);
-
-                    string stretchBotStr = Math.Abs(stretchBot - 1.0) > 0.01 ? string.Format("  ·  %{0:0}", stretchBot * 100.0) : "";
-                    DrawScaledProportionalText(g, botStr, fontBot, textBot, botRect, textHeightBot, bandHeightMm, boldnessBot, gapBot, stretchBot, useSoftG, spanMm, spread);
-
-                    DrawBadge(g, "ALT" + stretchBotStr, botRect.X + 6, botRect.Y + 5, currentColor2);
+                        // TABLA 2: Çift Şerit (Üst şeritte alt şerit renginde yazı, Alt şeritte üst şerit renginde yazı)
+                        Rectangle t2Upper = new Rectangle(t2Rect.X, t2Rect.Y, t2Rect.Width, dualBandPx);
+                        Rectangle t2Lower = new Rectangle(t2Rect.X, t2Rect.Y + dualBandPx + stripeGap, t2Rect.Width, dualBandPx);
+                        using (Brush bgUpper = new SolidBrush(dualTopColor))
+                        using (Brush bgLower = new SolidBrush(dualBotColor))
+                        using (Brush txtUpper = new SolidBrush(isDualTextCross ? dualBotColor : dualTextColor))
+                        using (Brush txtLower = new SolidBrush(isDualTextCross ? dualTopColor : dualTextColor))
+                        {
+                            g.FillRectangle(bgUpper, t2Upper);
+                            g.FillRectangle(bgLower, t2Lower);
+                            if (safeLeft > 10)
+                            {
+                                g.FillRectangle(lockShade, t2Upper.Left, t2Upper.Top, safeLeft - t2Upper.Left, t2Upper.Height);
+                                g.FillRectangle(lockShade, t2Lower.Left, t2Lower.Top, safeLeft - t2Lower.Left, t2Lower.Height);
+                            }
+                            if (safeRight < t2Rect.Right - 10)
+                            {
+                                g.FillRectangle(lockShade, safeRight, t2Upper.Top, t2Upper.Right - safeRight, t2Upper.Height);
+                                g.FillRectangle(lockShade, safeRight, t2Lower.Top, t2Lower.Right - safeRight, t2Lower.Height);
+                            }
+                            g.DrawRectangle(borderPen, t2Upper.X, t2Upper.Y, t2Upper.Width - 1, t2Upper.Height - 1);
+                            g.DrawRectangle(borderPen, t2Lower.X, t2Lower.Y, t2Lower.Width - 1, t2Lower.Height - 1);
+                            if (safeLeft > 10 && safeRight < t2Rect.Right - 10)
+                            {
+                                g.DrawLine(safePenDark, safeLeft, t2Rect.Top + 1, safeLeft, t2Rect.Bottom - 1);
+                                g.DrawLine(safePenLight, safeLeft + 1, t2Rect.Top + 1, safeLeft + 1, t2Rect.Bottom - 1);
+                                g.DrawLine(safePenDark, safeRight, t2Rect.Top + 1, safeRight, t2Rect.Bottom - 1);
+                                g.DrawLine(safePenLight, safeRight - 1, t2Rect.Top + 1, safeRight - 1, t2Rect.Bottom - 1);
+                            }
+                            DrawScaledProportionalText(g, topStr, fontTop, txtUpper, t2Upper, textHeightTop, bandMm, boldnessTop, gapTop, stretchTop, useSoftG, safeSpanMm, autoSpreadTop);
+                            DrawScaledProportionalText(g, botStr, fontBot, txtLower, t2Lower, textHeightBot, bandMm, boldnessBot, gapBot, stretchBot, useSoftG, safeSpanMm, autoSpreadBot);
+                            DrawBadge(g, "TABLA 2  ·  ÇİFT ŞERİT", t2Upper.X + 6, t2Upper.Y + 4, isDualTextCross ? dualBotColor : dualTextColor);
+                        }
+                    }
                 }
             }
         }
 
         private void DrawBadge(Graphics g, string label, float x, float y, Color fg)
-        {
-            DrawBadge(g, label, x, y, fg, Color.FromArgb(140, 15, 23, 42));
-        }
-
-        private void DrawBadge(Graphics g, string label, float x, float y, Color fg, Color bgColor)
         {
             // Küçük, okunaklı etiket: yarı saydam koyu zemin üzerinde beyaz yazı (her renkte okunur)
             using (Font badgeFont = new Font("Segoe UI", 7f, FontStyle.Bold))
@@ -9204,85 +9586,26 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 SizeF sz = g.MeasureString(label, badgeFont);
                 RectangleF r = new RectangleF(x + 2, y + 2, sz.Width + 10, sz.Height + 3);
                 using (GraphicsPath bp = UiRound(r, r.Height / 2f))
-                using (Brush bg = new SolidBrush(bgColor))
+                using (Brush bg = new SolidBrush(Color.FromArgb(140, 15, 23, 42)))
                     g.FillPath(bg, bp);
                 g.DrawString(label, badgeFont, Brushes.White, new PointF(r.X + 5, r.Y + 1.5f));
             }
         }
 
-        // Klipsin güvenli yazı yayı (mm): İsimli/Sıralı 258° x R 6.0369, Marka 310° x R 5.625 (üreticiyle aynı)
-        private static readonly double SafeSpanIsimliMm = 6.0369 * 258.0 * Math.PI / 180.0;   // 27.18 mm
-        private static readonly double SafeSpanMarkaMm = 4.50 * 1.25 * 310.0 * Math.PI / 180.0; // 30.43 mm
-
-        /// <summary>
-        /// Önizleme yazısını gerçek ölçüde (yatay ve dikey aynı px/mm, 1:1) çizer. rect = bandın tamamı,
-        /// spanMm x bandHeightMm = güvenli yazı alanı. Önizlemede otomatik sığdırma YOKTUR: yazı girilen boy ve
-        /// aralıkla çizilir; sınırı geçerse kırmızı çerçeve ve "TAŞTI" uyarısı gösterilir (üretim yine güvenli
-        /// sınırlarda küçültür).
-        /// </summary>
-        private void DrawScaledProportionalText(Graphics g, string text, string fontName, Brush brush, Rectangle rect, double textHeightMm, double bandHeightMm, double boldnessMm = 0.0, double charGapMm = 0.0, double verticalStretch = 1.0, bool useTurkishFix = false, double spanMm = 0.0, bool autoSpread = false)
+        private void DrawScaledProportionalText(Graphics g, string text, string fontName, Brush brush, Rectangle rect, double textHeightMm, double bandHeightMm, double boldnessMm = 0.0, double charGapMm = 0.0, double verticalStretch = 1.0, bool useTurkishFix = false, double safeSpanMm = 28.9715, bool autoSpread = false)
         {
-            if (spanMm <= 0.0) spanMm = SafeSpanIsimliMm;
+            if (string.IsNullOrEmpty(text)) return;
+
             float stretchY = (float)verticalStretch;
             if (stretchY <= 0.1f) stretchY = 1.0f;
 
-            // 1:1 ölçek: güvenli alan banda sığacak en büyük ortak px/mm
-            float pxPerMm = Math.Min((rect.Width - 12f) / (float)spanMm, rect.Height / (float)bandHeightMm);
-            if (pxPerMm <= 0.1f) return;
-            float spanPx = (float)(spanMm * pxPerMm);
-            float bandPx = (float)(bandHeightMm * pxPerMm);
-            float midX = rect.X + rect.Width / 2f;
-            float cy = rect.Y + rect.Height / 2f;
-            RectangleF safe = new RectangleF(midX - spanPx / 2f, cy - bandPx / 2f, spanPx, bandPx);
+            float pxPerMm = (float)rect.Height / (float)bandHeightMm;
+            float targetHeightPx = (float)(textHeightMm * pxPerMm);
+            if (targetHeightPx < 4f) targetHeightPx = 4f;
 
-            // Güvenli yay dışı (kilit / menteşe / dikiş bölgesi) hafif karartılır
-            using (Brush dim = new SolidBrush(Color.FromArgb(60, 0, 0, 0)))
-            {
-                if (safe.Left > rect.Left) g.FillRectangle(dim, rect.Left, rect.Top, safe.Left - rect.Left, rect.Height);
-                if (safe.Right < rect.Right) g.FillRectangle(dim, safe.Right, rect.Top, rect.Right - safe.Right, rect.Height);
-                if (safe.Top > rect.Top + 0.5f) g.FillRectangle(dim, safe.Left, rect.Top, safe.Width, safe.Top - rect.Top);
-                if (safe.Bottom < rect.Bottom - 0.5f) g.FillRectangle(dim, safe.Left, safe.Bottom, safe.Width, rect.Bottom - safe.Bottom);
-            }
-
-            string overflow = null;
-            if (!string.IsNullOrEmpty(text))
-                overflow = DrawTrueScaleText(g, text, fontName, brush, rect, safe, pxPerMm, spanMm, bandHeightMm,
-                                             textHeightMm, boldnessMm, charGapMm, stretchY, useTurkishFix, autoSpread);
-
-            // Kilit sınırları: her zeminde görünen iki tonlu kesikli çizgi
-            using (Pen dark = new Pen(Color.FromArgb(150, 0, 0, 0), 1f))
-            using (Pen light = new Pen(Color.FromArgb(170, 255, 255, 255), 1f))
-            {
-                dark.DashPattern = new float[] { 3f, 3f };
-                light.DashPattern = new float[] { 3f, 3f };
-                light.DashOffset = 3f;
-                foreach (float x in new[] { safe.Left, safe.Right })
-                {
-                    if (x <= rect.Left + 1 || x >= rect.Right - 1) continue;
-                    g.DrawLine(dark, x, rect.Top + 1, x, rect.Bottom - 1);
-                    g.DrawLine(light, x, rect.Top + 1, x, rect.Bottom - 1);
-                }
-            }
-
-            if (overflow != null)
-            {
-                using (Pen red = new Pen(Color.FromArgb(230, 220, 38, 38), 2f))
-                    g.DrawRectangle(red, safe.X + 1, safe.Y + 1, safe.Width - 2, safe.Height - 2);
-                DrawBadge(g, "TAŞTI: " + overflow + " (Baskıda küçültülür)", rect.X + 6, rect.Bottom - 22, Color.White, Color.FromArgb(225, 200, 30, 30));
-            }
-        }
-
-        /// <summary>Yazıyı gerçek ölçüde çizer; sınır aşımı varsa açıklamasını döner, yoksa null.</summary>
-        private string DrawTrueScaleText(Graphics g, string text, string fontName, Brush brush, Rectangle rect, RectangleF safe,
-            float pxPerMm, double spanMm, double bandHeightMm, double textHeightMm, double boldnessMm, double charGapMm,
-            float stretchY, bool useTurkishFix, bool autoSpread)
-        {
-            double boldMm = Math.Max(0.0, boldnessMm);
-            float boldnessPx = (float)(boldMm * pxPerMm);
-            // Üreticiyle aynı: dış büyük harf boyu = harf boyu (kalınlık payı dahil)
-            float glyphPx = (float)(Math.Max(0.5, textHeightMm - 2.0 * boldMm) * pxPerMm);
-            if (glyphPx < 3f) glyphPx = 3f;
             float extraGapPx = (float)(charGapMm * pxPerMm);
+            float boldnessPx = (float)(boldnessMm * pxPerMm);
+            if (boldnessPx < 0f) boldnessPx = 0f;
 
             FontStyle style = FontStyle.Bold;
             FontFamily ff = FontManager.GetFontFamily(fontName);
@@ -9300,28 +9623,35 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 }
             }
             catch { }
-            float emSize = refEmSize * (glyphPx / capHeightAtRef);
 
-            List<GraphicsPath> charPaths = new List<GraphicsPath>();
-            List<RectangleF> charB = new List<RectangleF>();
-            List<float> charOriginsX = new List<float>();
-            float textMinY = float.MaxValue, textMaxY = float.MinValue;
+            float emSize = refEmSize * (targetHeightPx / capHeightAtRef);
 
             using (Font finalFont = FontManager.CreateFont(fontName, emSize, style, GraphicsUnit.Pixel))
             {
                 List<RectangleF> naturalBounds = GetNaturalCharBounds(g, text, finalFont, StringFormat.GenericTypographic);
+
+                List<char> chars = new List<char>();
+                List<GraphicsPath> charPaths = new List<GraphicsPath>();
+                List<float> charOriginsX = new List<float>();
+
+                float minLeftPx = float.MaxValue;
+                float maxRightPx = float.MinValue;
+                float textMinY = float.MaxValue;
+                float textMaxY = float.MinValue;
                 int gIdx = 0;
-                float clearancePx = (float)((0.65 + Math.Min(0.0, charGapMm)) * pxPerMm);
+                float clearancePx = (float)((0.25 + Math.Min(0.0, charGapMm)) * pxPerMm);
                 float prevRightPx = float.MinValue;
+
                 for (int i = 0; i < text.Length; i++)
                 {
                     char c = text[i];
                     if (c == ' ') continue;
                     if (i >= naturalBounds.Count) break;
+
                     RectangleF nb = naturalBounds[i];
+
                     GraphicsPath gpChar = CreateCharPath(c, ff, (int)style, emSize, StringFormat.GenericTypographic, useTurkishFix);
                     RectangleF b = gpChar.GetBounds();
-                    if (b.Width <= 0 || b.Height <= 0) { gpChar.Dispose(); continue; }
 
                     float originX = nb.X + (gIdx * extraGapPx);
                     if (gIdx > 0 && prevRightPx > float.MinValue)
@@ -9330,103 +9660,264 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                         if (originX < reqOriginX) originX = reqOriginX;
                     }
                     prevRightPx = originX + b.Right + boldnessPx;
+                    chars.Add(c);
                     charPaths.Add(gpChar);
-                    charB.Add(b);
                     charOriginsX.Add(originX);
+
+                    float cLeft = originX + b.Left;
+                    float cRight = originX + b.Right + (boldnessPx * 2.0f);
+                    if (cLeft < minLeftPx) minLeftPx = cLeft;
+                    if (cRight > maxRightPx) maxRightPx = cRight;
+
                     if (b.Top < textMinY) textMinY = b.Top;
                     if (b.Bottom > textMaxY) textMaxY = b.Bottom;
+
                     gIdx++;
                 }
-            }
-            if (charPaths.Count == 0) return null;
 
-            Func<float[]> extent = () =>
-            {
-                float l = float.MaxValue, r = float.MinValue;
-                for (int k = 0; k < charPaths.Count; k++)
+                if (chars.Count == 0) return;
+
+                // Üreticiyle aynı kural: aksanlar banda sığmıyorsa yalnızca aksanları basıklaştır,
+                // yine sığmıyorsa tüm yazıyı dikeyde küçült.
+                // Önizlemede otomatik küçültme/sıkıştırma yapma: kullanıcı gerçek boyutu ve taşmayı görsün!
+                double allowedMm = ComputeSafeMaxTextMm(bandHeightMm);
+                double embossMm = numEmboss != null ? (double)numEmboss.Value : 0.0;
+                double chamferDeg = numChamfer != null ? (double)numChamfer.Value : 0.0;
+                double chamferMm = (chamferDeg > 0.0 && chamferDeg < 89.0 && embossMm > 1e-4) ? embossMm / Math.Tan(chamferDeg * Math.PI / 180.0) : 0.0;
+                double totalReqVMm = ((textMaxY - textMinY + 2f * boldnessPx) * stretchY) / pxPerMm + chamferMm;
+
+                float totalW = maxRightPx - minLeftPx;
+                float textCenterY = (textMinY + textMaxY) * 0.5f;
+
+                // Kısa yazılarda yalnızca "Kısa yazıyı yaya yay" tiki açıksa otomatik harf aralığı yayma uygula
+                float availW = Math.Min(rect.Width - 16f, (float)(safeSpanMm * pxPerMm));
+                if (autoSpread && totalW < availW && totalW > 0f && charOriginsX.Count > 1 && charGapMm >= 0.0 && charGapMm <= 0.05)
                 {
-                    float cl = charOriginsX[k] + charB[k].Left - boldnessPx;
-                    float cr = charOriginsX[k] + charB[k].Right + 2f * boldnessPx;
-                    if (cl < l) l = cl;
-                    if (cr > r) r = cr;
-                }
-                return new[] { l, r };
-            };
-            float[] ext = extent();
-            float spanPx = (float)(spanMm * pxPerMm);
-
-            // "Kısa yazıyı yaya yay" açıksa üreticiyle aynı kuralla harfleri güvenli yaya aç
-            float totalW0 = ext[1] - ext[0];
-            if (autoSpread && charPaths.Count > 1 && totalW0 < spanPx && charGapMm >= 0.0 && charGapMm <= 0.05)
-            {
-                float extra = (spanPx - totalW0) / (charPaths.Count - 1);
-                float maxAuto = (float)(((charPaths.Count >= 4) ? 2.60 : 1.50) * pxPerMm);
-                if (extra > maxAuto) extra = maxAuto;
-                if (extra > 0.05f * pxPerMm)
-                {
-                    for (int k = 1; k < charOriginsX.Count; k++) charOriginsX[k] += k * extra;
-                    ext = extent();
-                }
-            }
-
-            float totalW = ext[1] - ext[0];
-            float textMidLocal = (ext[0] + ext[1]) * 0.5f;
-            float textCenterY = (textMinY + textMaxY) * 0.5f;
-            float midX = safe.X + safe.Width / 2f;
-            float cy = safe.Y + safe.Height / 2f;
-
-            // Sınır kontrolü (üreticiyle aynı ölçüler)
-            double embossMm = numEmboss != null ? (double)numEmboss.Value : 0.0;
-            double chamferDeg = numChamfer != null ? (double)numChamfer.Value : 0.0;
-            double chamferMm = (chamferDeg > 0.0 && chamferDeg < 89.0 && embossMm > 1e-4) ? embossMm / Math.Tan(chamferDeg * Math.PI / 180.0) : 0.0;
-            double allowedMm = bandHeightMm > 5.0 ? 7.60 : 4.00;
-            double heightMm = (textMaxY - textMinY + 2f * boldnessPx) * stretchY / pxPerMm + chamferMm;
-            double widthMm = totalW / pxPerMm;
-            List<string> over = new List<string>();
-            if (heightMm > allowedMm + 0.005)
-                over.Add(string.Format(CultureInfo.InvariantCulture, "yükseklik {0:F2}/{1:F2} mm", heightMm, allowedMm));
-            if (widthMm > spanMm + 0.005)
-                over.Add(string.Format(CultureInfo.InvariantCulture, "genişlik {0:F2}/{1:F2} mm", widthMm, spanMm));
-
-            GraphicsState clipState = g.Save();
-            g.SetClip(rect, CombineMode.Intersect);
-            try
-            {
-                for (int i = 0; i < charPaths.Count; i++)
-                {
-                    GraphicsPath gp = charPaths[i];
-                    GraphicsState gState = g.Save();
-                    try
+                    float remainingPx = availW - totalW;
+                    float extraPerGapPx = remainingPx / (charOriginsX.Count - 1);
+                    float maxAutoGapPx = (float)(((charOriginsX.Count >= 4) ? 2.60 : 1.50) * pxPerMm);
+                    if (extraPerGapPx > maxAutoGapPx) extraPerGapPx = maxAutoGapPx;
+                    if (extraPerGapPx > 0.05f * pxPerMm)
                     {
-                        g.TranslateTransform(midX + (charOriginsX[i] - textMidLocal), cy);
-                        if (Math.Abs(stretchY - 1.0f) > 0.001f) g.ScaleTransform(1f, stretchY);
-                        g.TranslateTransform(0, -textCenterY);
-                        g.FillPath(brush, gp);
-                        if (boldnessPx > 0.05f)
+                        float newMinLeft = float.MaxValue;
+                        float newMaxRight = float.MinValue;
+                        for (int k = 0; k < charOriginsX.Count; k++)
                         {
-                            using (Pen pen = new Pen(brush, boldnessPx * 2.0f))
+                            if (k > 0) charOriginsX[k] += k * extraPerGapPx;
+                            RectangleF b = charPaths[k].GetBounds();
+                            float cLeft = charOriginsX[k] + b.Left;
+                            float cRight = charOriginsX[k] + b.Right + (boldnessPx * 2.0f);
+                            if (cLeft < newMinLeft) newMinLeft = cLeft;
+                            if (cRight > newMaxRight) newMaxRight = cRight;
+                        }
+                        minLeftPx = newMinLeft;
+                        maxRightPx = newMaxRight;
+                        totalW = maxRightPx - minLeftPx;
+                    }
+                }
+
+                // Önizlemede yatay sıkıştırma yok (fitX = 1.0f); taşma varsa kırmızı uyarı rozeti gösterilir
+                double totalReqWMm = totalW / pxPerMm;
+                bool overH = totalReqVMm > allowedMm + 0.02;
+                bool overW = totalReqWMm > safeSpanMm + 0.05;
+                float fitX = 1.0f;
+                float midX = rect.X + rect.Width / 2f;
+                float textMidLocal = minLeftPx + totalW / 2f;
+                float cy = rect.Y + rect.Height / 2f;
+
+                GraphicsState clipState = g.Save();
+                g.SetClip(rect, CombineMode.Intersect);
+
+                try
+                {
+                    for (int i = 0; i < chars.Count; i++)
+                    {
+                        char c = chars[i];
+                        GraphicsPath gp = charPaths[i];
+                        float originX = charOriginsX[i];
+
+                        if (gp != null)
+                        {
+                            GraphicsState gState = g.Save();
+                            try
                             {
-                                pen.LineJoin = LineJoin.Round;
-                                g.DrawPath(pen, gp);
+                                g.TranslateTransform(midX + (originX - textMidLocal) * fitX, cy);
+                                if (Math.Abs(stretchY - 1.0f) > 0.001f || fitX < 0.999f)
+                                {
+                                    g.ScaleTransform(fitX, stretchY);
+                                }
+                                g.TranslateTransform(0, -textCenterY);
+
+                                g.FillPath(brush, gp);
+
+                                if (boldnessPx > 0.05f)
+                                {
+                                    using (Pen pen = new Pen(brush, boldnessPx * 2.0f))
+                                    {
+                                        pen.LineJoin = LineJoin.Round;
+                                        g.DrawPath(pen, gp);
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                g.Restore(gState);
+                                gp.Dispose();
                             }
                         }
                     }
-                    finally
+                }
+                finally
+                {
+                    g.Restore(clipState);
+                }
+
+                if (overH || overW)
+                {
+                    using (Pen warnPen = new Pen(Color.FromArgb(220, 220, 38, 38), 2f))
+                        g.DrawRectangle(warnPen, rect.X + 1, rect.Y + 1, rect.Width - 3, rect.Height - 3);
+
+                    string warnTxt = "TAŞTI:";
+                    if (overW) warnTxt += string.Format(CultureInfo.InvariantCulture, " Yatay {0:F1}/{1:F1}mm", totalReqWMm, safeSpanMm);
+                    if (overH) warnTxt += string.Format(CultureInfo.InvariantCulture, " Dikey {0:F2}/{1:F2}mm", totalReqVMm, allowedMm);
+                    warnTxt += " (Baskıda küçültülür)";
+
+                    using (Font wf = new Font("Segoe UI", 7f, FontStyle.Bold))
                     {
-                        g.Restore(gState);
-                        gp.Dispose();
+                        SizeF wsz = g.MeasureString(warnTxt, wf);
+                        RectangleF wr = new RectangleF(rect.Right - wsz.Width - 16f, rect.Y + 4f, wsz.Width + 10f, wsz.Height + 3f);
+                        using (GraphicsPath wp = UiRound(wr, wr.Height / 2f))
+                        using (Brush wbg = new SolidBrush(Color.FromArgb(225, 185, 28, 28)))
+                            g.FillPath(wbg, wp);
+                        g.DrawString(warnTxt, wf, Brushes.White, new PointF(wr.X + 5f, wr.Y + 1.5f));
                     }
                 }
             }
-            finally
+        }
+
+        private double ComputeAutoSpreadGapMm(string text, string fontName, double textHeightMm, double boldnessMm, double safeSpanMm, bool useTurkishFix)
+        {
+            if (string.IsNullOrEmpty(text) || textHeightMm <= 0.1) return 0.0;
+            FontFamily ff = FontManager.GetFontFamily(string.IsNullOrEmpty(fontName) ? "Trebuchet MS" : fontName);
+            FontStyle style = ff.IsStyleAvailable(FontStyle.Bold) ? FontStyle.Bold : FontStyle.Regular;
+            float emSize = 100f;
+            double refH = 70.0;
+            using (GraphicsPath rGp = new GraphicsPath())
             {
-                g.Restore(clipState);
+                rGp.AddString("H0", ff, (int)style, emSize, new PointF(0, 0), StringFormat.GenericTypographic);
+                rGp.Flatten(null, 0.20f);
+                RectangleF rb = rGp.GetBounds();
+                if (rb.Height > 10f) refH = rb.Height;
             }
-            return over.Count > 0 ? string.Join(" · ", over.ToArray()) : null;
+            double scaleW = textHeightMm / refH;
+            double boldL = boldnessMm > 0 ? boldnessMm / scaleW : 0.0;
+            double minClearL = 0.25 / scaleW;
+            List<RectangleF> natBounds;
+            using (Bitmap bmp = new Bitmap(1, 1))
+            using (Graphics gd = Graphics.FromImage(bmp))
+            using (Font f = FontManager.CreateFont(string.IsNullOrEmpty(fontName) ? "Trebuchet MS" : fontName, emSize, style, GraphicsUnit.Pixel))
+                natBounds = GetNaturalCharBounds(gd, text, f, StringFormat.GenericTypographic);
+
+            double prevR = double.MinValue, minL = double.MaxValue, maxR = double.MinValue;
+            int gCnt = 0;
+            for (int i = 0; i < text.Length; i++)
+            {
+                if (text[i] == ' ' || i >= natBounds.Count) continue;
+                using (GraphicsPath gp = CreateCharPath(text[i], ff, (int)style, emSize, StringFormat.GenericTypographic, useTurkishFix))
+                {
+                    gp.Flatten(null, 0.20f);
+                    RectangleF cb = gp.GetBounds();
+                    if (cb.Width <= 0 || cb.Height <= 0) continue;
+                    double ox = natBounds[i].X;
+                    if (gCnt > 0 && prevR > double.MinValue)
+                    {
+                        double req = prevR + minClearL - (cb.Left - boldL);
+                        if (ox < req) ox = req;
+                    }
+                    double cl = ox + cb.Left - boldL;
+                    double cr = ox + cb.Right + boldL * 2.0;
+                    prevR = ox + cb.Right + boldL;
+                    if (cl < minL) minL = cl;
+                    if (cr > maxR) maxR = cr;
+                    gCnt++;
+                }
+            }
+            if (gCnt <= 1 || maxR <= minL) return 0.0;
+            double totalW = (maxR - minL) * scaleW;
+            if (totalW >= safeSpanMm) return 0.0;
+            double extra = (safeSpanMm - totalW) / (gCnt - 1);
+            double maxAuto = (gCnt >= 4) ? 2.60 : 1.50;
+            if (extra > maxAuto) extra = maxAuto;
+            return (extra > 0.05) ? Math.Round(extra, 2) : 0.0;
+        }
+
+        private void ApplyGapBox(NumericUpDown box, bool spreadOn, ref decimal? saved, ref decimal? lastAuto, double computed)
+        {
+            if (box == null) return;
+            if (!spreadOn)
+            {
+                if (saved.HasValue && lastAuto.HasValue && Math.Abs((double)(box.Value - lastAuto.Value)) < 0.02)
+                    box.Value = Math.Max(box.Minimum, Math.Min(box.Maximum, saved.Value));
+                saved = null; lastAuto = null;
+                return;
+            }
+            bool eligible = (box.Value >= 0.00m && box.Value <= 0.05m) || (lastAuto.HasValue && Math.Abs((double)(box.Value - lastAuto.Value)) < 0.02);
+            if (!eligible) return;
+            if (!saved.HasValue) saved = box.Value;
+            decimal val = (decimal)computed;
+            if (val < box.Minimum) val = box.Minimum;
+            if (val > box.Maximum) val = box.Maximum;
+            lastAuto = val;
+            box.Value = val;
+        }
+
+        private void SyncAutoSpreadGaps()
+        {
+            if (isApplyingAutoGap) return;
+            isApplyingAutoGap = true;
+            try
+            {
+                double safeSpan = (currentMode == GeneratorMode.MarkaTipi)
+                    ? (5.625 * (310.0 * Math.PI / 180.0))
+                    : (6.0369 * (275.0 * Math.PI / 180.0));
+                bool trFix = chkSoftG != null && chkSoftG.Checked;
+                if (currentMode == GeneratorMode.SiraliKlips)
+                {
+                    bool onSeq = chkAutoSpreadSeq != null && chkAutoSpreadSeq.Checked;
+                    var _syncCust = ParseSeqCustomLabels(); string sNum = _syncCust.Count > 0 ? _syncCust[0] : (numSeqStart != null ? ((int)numSeqStart.Value).ToString("D2") : "01");
+                    string sFont = cmbSeqFont != null && cmbSeqFont.SelectedItem != null ? cmbSeqFont.SelectedItem.ToString() : "Trebuchet MS";
+                    double sH = numSeqHeight != null ? (double)numSeqHeight.Value : 7.00;
+                    double sB = numSeqWidth != null ? (double)numSeqWidth.Value : 0.0;
+                    double gSeq = onSeq ? ComputeAutoSpreadGapMm(sNum, sFont, sH, sB, safeSpan, false) : 0.0;
+                    ApplyGapBox(numSeqGap, onSeq, ref savedGapSeq, ref lastAutoGapSeq, gSeq);
+                }
+                else
+                {
+                    bool onTop = chkAutoSpreadTop != null && chkAutoSpreadTop.Checked;
+                    bool onBot = chkAutoSpreadBot != null && chkAutoSpreadBot.Checked;
+                    string tStr = ProcessTextWithSoftG(txtTopText.Text ?? "", trFix);
+                    string bStr = ProcessTextWithSoftG(string.IsNullOrEmpty(txtBotText.Text) ? "0538 364 92 34" : txtBotText.Text, trFix);
+                    string fTop = cmbFontTop != null && cmbFontTop.SelectedItem != null ? cmbFontTop.SelectedItem.ToString() : "Poppins";
+                    string fBot = cmbFontBot != null && cmbFontBot.SelectedItem != null ? cmbFontBot.SelectedItem.ToString() : "Poppins";
+                    double hTop = numTextHeightTop != null ? (double)numTextHeightTop.Value : 3.50;
+                    double hBot = numTextHeightBot != null ? (double)numTextHeightBot.Value : 3.55;
+                    double bTop = numWidthScaleTop != null ? (double)numWidthScaleTop.Value : 0.0;
+                    double bBot = numWidthScaleBot != null ? (double)numWidthScaleBot.Value : 0.0;
+                    double gTop = onTop ? ComputeAutoSpreadGapMm(tStr, fTop, hTop, bTop, safeSpan, trFix) : 0.0;
+                    double gBot = onBot ? ComputeAutoSpreadGapMm(bStr, fBot, hBot, bBot, safeSpan, trFix) : 0.0;
+                    ApplyGapBox(numCharGapTop, onTop, ref savedGapTop, ref lastAutoGapTop, gTop);
+                    ApplyGapBox(numCharGapBot, onBot, ref savedGapBot, ref lastAutoGapBot, gBot);
+                }
+            }
+            finally { isApplyingAutoGap = false; }
         }
 
         private void UpdateFontPreview()
         {
+            if (isApplyingAutoGap) return;
+            SyncAutoSpreadGaps();
+            double modelH = GetSelectedModelHeightMm();
+            bool isDualPlate = modelH > 5.0;
             if (currentMode == GeneratorMode.SiraliKlips)
             {
                 string seqFont = cmbSeqFont != null && cmbSeqFont.SelectedItem != null ? cmbSeqFont.SelectedItem.ToString() : "Trebuchet MS";
@@ -9436,8 +9927,8 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 if (lblScaleInfo != null)
                 {
                     lblScaleInfo.Text = string.Format(CultureInfo.InvariantCulture,
-                "{0}  ·  {1:F2} mm  ·  9 mm klips",
-                seqFont, seqH);
+                "{0}  ·  {1:F2} mm  ·  {2:0.##} mm ({3})",
+                seqFont, seqH, modelH, isDualPlate ? "2 Tabla" : "Tek Tabla");
                 }
             }
             else
@@ -9458,11 +9949,16 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
                 if (lblScaleInfo != null)
                 {
-                    double strTop = numStretchTop != null ? (double)numStretchTop.Value : 100.0;
-                    double strBot = numStretchBot != null ? (double)numStretchBot.Value : 100.0;
-                    lblScaleInfo.Text = string.Equals(fontTop, fontBot, StringComparison.OrdinalIgnoreCase)
-                        ? string.Format(CultureInfo.InvariantCulture, "{0}  ·  üst {1:F2} mm  ·  alt {2:F2} mm", fontTop, hTop, hBot)
-                        : string.Format(CultureInfo.InvariantCulture, "Üst: {0} {1:F2} mm  ·  Alt: {2} {3:F2} mm", fontTop, hTop, fontBot, hBot);
+                    if (!isDualPlate)
+                    {
+                        lblScaleInfo.Text = string.Format(CultureInfo.InvariantCulture, "{0}  ·  {1:F2} mm  ·  {2:0.##} mm Tek", fontTop, hTop, modelH);
+                    }
+                    else
+                    {
+                        lblScaleInfo.Text = string.Equals(fontTop, fontBot, StringComparison.OrdinalIgnoreCase)
+                            ? string.Format(CultureInfo.InvariantCulture, "{0}  ·  üst {1:F2} mm  ·  alt {2:F2} mm  ·  {3:0.##} mm", fontTop, hTop, hBot, modelH)
+                            : string.Format(CultureInfo.InvariantCulture, "Üst: {0} {1:F2} · Alt: {2} {3:F2} · {4:0.##} mm", fontTop, hTop, fontBot, hBot, modelH);
+                    }
                 }
             }
 
@@ -9476,6 +9972,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         {
             // Kullanıcı ne yazarsa yazsın metin kutusundaki yazısına DOKUNMA!
             UpdateFontPreview();
+            UpdatePreviewSummary();
         }
 
         private void TxtBotText_TextChanged(object sender, EventArgs e)
@@ -9508,6 +10005,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             }
 
             UpdateFontPreview();
+            UpdatePreviewSummary();
         }
 
         private static int MapCursorPosition(string original, string converted, int origPos)
@@ -9555,7 +10053,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 if (Directory.Exists(tDir)) ofd.InitialDirectory = tDir;
                 if (ofd.ShowDialog() == DialogResult.OK)
                 {
-                    txtBakPath.Text = ofd.FileName;
+                    selectedBakPath = ofd.FileName;
                 }
             }
         }
@@ -9596,14 +10094,1130 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             }
         }
 
+        private static void DrawColorSwatch(Graphics g, int x, int y, int sz, bool isTwoColor, Color c1, Color c2)
+        {
+            if (isTwoColor)
+            {
+                int half = sz / 2;
+                using (Brush bTop = new SolidBrush(c2))
+                using (Brush bBot = new SolidBrush(c1))
+                {
+                    g.FillRectangle(bTop, x, y, sz, half);
+                    g.FillRectangle(bBot, x, y + half, sz, sz - half);
+                }
+                using (Pen midP = new Pen(Color.FromArgb(140, 0, 0, 0), 1))
+                    g.DrawLine(midP, x, y + half, x + sz, y + half);
+            }
+            else
+            {
+                using (Brush bBg = new SolidBrush(c1))
+                    g.FillRectangle(bBg, x, y, sz, sz);
+                using (Brush bFg = new SolidBrush(c2))
+                using (Font f = new Font("Segoe UI", Math.Max(7f, sz * 0.52f), FontStyle.Bold))
+                {
+                    SizeF tsz = g.MeasureString("A", f);
+                    g.DrawString("A", f, bFg, x + (sz - tsz.Width) * 0.5f, y + (sz - tsz.Height) * 0.5f);
+                }
+            }
+            using (Pen border = new Pen(Color.FromArgb(140, 100, 116, 139), 1))
+                g.DrawRectangle(border, x, y, sz - 1, sz - 1);
+        }
+
+        private static string GuessColorName(Color c)
+        {
+            if (c.R > 220 && c.G > 220 && c.B > 220) return "Beyaz";
+            if (c.R < 50 && c.G < 50 && c.B < 50) return "Siyah";
+            if (c.R > 200 && c.G > 160 && c.B < 100) return "Sarı";
+            if (c.R > 180 && c.G < 80 && c.B < 80) return "Kırmızı";
+            if (c.R > 200 && c.G > 80 && c.G < 160 && c.B < 80) return "Turuncu";
+            if (c.G > 120 && c.R < 100 && c.B < 120) return "Yeşil";
+            if (c.B > 130 && c.R < 100) return "Mavi";
+            return ColorToHex(c);
+        }
+
+        private static double RelLuminance(Color c)
+        {
+            Func<double, double> lin = v => { v /= 255.0; return (v <= 0.03928) ? v / 12.92 : Math.Pow((v + 0.055) / 1.055, 2.4); };
+            return 0.2126 * lin(c.R) + 0.7152 * lin(c.G) + 0.0722 * lin(c.B);
+        }
+
+        private static double ContrastRatio(Color a, Color b)
+        {
+            double l1 = RelLuminance(a), l2 = RelLuminance(b);
+            if (l1 < l2) { double t = l1; l1 = l2; l2 = t; }
+            return (l1 + 0.05) / (l2 + 0.05);
+        }
+
+        private BasketItem CaptureCurrentBasketItem(bool twoColor, int qty, string c1Hex, string c2Hex, string c3Hex, string cLabel)
+        {
+            bool useSoftG = (chkSoftG != null && chkSoftG.Checked);
+            bool autoSpread = (currentMode == GeneratorMode.SiraliKlips)
+                ? (chkAutoSpreadSeq != null && chkAutoSpreadSeq.Checked)
+                : (chkAutoSpreadTop != null && chkAutoSpreadTop.Checked);
+            string topT = ProcessTextWithSoftG(txtTopText.Text.Trim(), useSoftG);
+            string botT = ProcessTextWithSoftG(txtBotText.Text.Trim(), useSoftG);
+            return new BasketItem
+            {
+                Mode = currentMode,
+                IsTwoColorBody = twoColor,
+                ModelHeightMm = GetSelectedModelHeightMm(),
+                TopText = topT,
+                BotText = botT,
+                FontTop = cmbFontTop != null && cmbFontTop.SelectedItem != null ? cmbFontTop.SelectedItem.ToString() : "Poppins",
+                FontBot = cmbFontBot != null && cmbFontBot.SelectedItem != null ? cmbFontBot.SelectedItem.ToString() : "Poppins",
+                TextHeightTop = numTextHeightTop != null ? (double)numTextHeightTop.Value : 3.50,
+                TextHeightBot = numTextHeightBot != null ? (double)numTextHeightBot.Value : 3.55,
+                CharGapTop = numCharGapTop != null ? (double)numCharGapTop.Value : 0.0,
+                CharGapBot = numCharGapBot != null ? (double)numCharGapBot.Value : 0.0,
+                BoldnessTop = numWidthScaleTop != null ? (double)numWidthScaleTop.Value : 0.0,
+                BoldnessBot = numWidthScaleBot != null ? (double)numWidthScaleBot.Value : 0.0,
+                StretchTop = numStretchTop != null ? (double)numStretchTop.Value : 100.0,
+                StretchBot = numStretchBot != null ? (double)numStretchBot.Value : 100.0,
+                UseTurkishFix = useSoftG,
+                AutoSpread = autoSpread,
+                NoBrim = (chkNoBrim != null && chkNoBrim.Checked),
+                LayerHeight = GetSelectedLayerHeight(),
+                SeqStart = numSeqStart != null ? (int)numSeqStart.Value : 1,
+                SeqEnd = numSeqEnd != null ? (int)numSeqEnd.Value : 10,
+                SeqIncludeGender = chkIncludeGender != null && chkIncludeGender.Checked,
+                SeqCustomLabels = (currentMode == GeneratorMode.SiraliKlips) ? ParseSeqCustomLabels() : null,
+                SeqFont = cmbSeqFont != null && cmbSeqFont.SelectedItem != null ? cmbSeqFont.SelectedItem.ToString() : "Trebuchet MS",
+                SeqHeight = numSeqHeight != null ? (double)numSeqHeight.Value : 7.00,
+                SeqGap = numSeqGap != null ? (double)numSeqGap.Value : 0.0,
+                SeqBoldness = numSeqWidth != null ? (double)numSeqWidth.Value : 0.0,
+                SeqStretch = numSeqStretch != null ? (double)numSeqStretch.Value : 100.0,
+                EmbossMm = numEmboss != null ? (double)numEmboss.Value : 0.20,
+                EmbedMm = numEmbed != null ? (double)numEmbed.Value : 0.60,
+                ChamferDeg = numChamfer != null ? (double)numChamfer.Value : 0.0,
+                Material = cmbMaterial != null && cmbMaterial.SelectedItem != null ? cmbMaterial.SelectedItem.ToString() : "PLA",
+                SpeedProfile = (rbSpeedSlow != null && rbSpeedSlow.Checked) ? "slow" : "fast",
+                Color1Hex = c1Hex,
+                Color2Hex = c2Hex,
+                Color3Hex = c3Hex,
+                ColorLabel = cLabel,
+                Quantity = Math.Max(1, qty)
+            };
+        }
+
+        private void RefreshBasketUi(int selectIdx = -1)
+        {
+            if (lstBasket == null) return;
+            lstBasket.Items.Clear();
+            int totalKlips = 0;
+            foreach (var it in basketItems)
+            {
+                lstBasket.Items.Add(it.SummaryLine());
+                if (it.Mode == GeneratorMode.SiraliKlips)
+                {
+                    int n;
+                    if (it.SeqCustomLabels != null && it.SeqCustomLabels.Count > 0) n = it.SeqCustomLabels.Count;
+                    else if (it.SeqStart > it.SeqEnd && !string.IsNullOrEmpty(it.TopText)) n = 1;
+                    else n = Math.Max(1, it.SeqEnd - it.SeqStart + 1) + (it.SeqIncludeGender ? 2 : 0);
+                    totalKlips += n * it.Quantity;
+                }
+                else totalKlips += it.Quantity;
+            }
+            if (selectIdx >= 0 && selectIdx < lstBasket.Items.Count) lstBasket.SelectedIndex = selectIdx;
+            if (lblBasketSummary != null) lblBasketSummary.Text = string.Format("{0} kalem · {1} klips", basketItems.Count, totalKlips);
+            if (btnOpenBasket != null)
+            {
+                btnOpenBasket.Text = string.Format("Sepet ({0})", basketItems.Count);
+                if (btnOpenBasket is ModernButton)
+                    ((ModernButton)btnOpenBasket).Kind = (basketItems.Count > 0) ? ButtonKind.Primary : ButtonKind.Secondary;
+            }
+        }
+
+        private Panel toastPanel;
+        private Label toastLabel;
+        private System.Windows.Forms.Timer toastTimer;
+
+        private void ShowToast(string message)
+        {
+            if (this.IsDisposed) return;
+            if (toastPanel == null)
+            {
+                toastPanel = new Panel
+                {
+                    BackColor = Color.FromArgb(22, 163, 74),
+                    Height = 38,
+                    Visible = false
+                };
+                toastLabel = new Label
+                {
+                    AutoSize = true,
+                    ForeColor = Color.White,
+                    BackColor = Color.Transparent,
+                    Font = UiF(9.5f, true),
+                    Location = new Point(14, 9),
+                    UseMnemonic = false
+                };
+                toastPanel.Controls.Add(toastLabel);
+                this.Controls.Add(toastPanel);
+            }
+            toastLabel.Text = "✓  " + message;
+            toastPanel.Width = Math.Max(190, toastLabel.PreferredWidth + 28);
+            int x = (btnAddToBasket != null)
+                ? Math.Max(UiMargin, Math.Min(this.ClientSize.Width - toastPanel.Width - UiMargin, btnAddToBasket.Left))
+                : (this.ClientSize.Width - toastPanel.Width - UiMargin);
+            int y = (btnAddToBasket != null && btnAddToBasket.Parent != null)
+                ? (btnAddToBasket.Parent.Top - toastPanel.Height - 10)
+                : (this.ClientSize.Height - 110);
+            toastPanel.Location = new Point(x, y);
+            toastPanel.Visible = true;
+            toastPanel.BringToFront();
+
+            if (toastTimer == null)
+            {
+                toastTimer = new System.Windows.Forms.Timer { Interval = 1800 };
+                toastTimer.Tick += (s, e) =>
+                {
+                    toastTimer.Stop();
+                    if (toastPanel != null && !toastPanel.IsDisposed) toastPanel.Visible = false;
+                };
+            }
+            toastTimer.Stop();
+            toastTimer.Start();
+        }
+
+        private void BtnAddToBasket_Click(object sender, EventArgs e)
+        {
+            bool isDualPlate = GetSelectedModelHeightMm() > 5.0;
+            if (currentMode != GeneratorMode.SiraliKlips && (string.IsNullOrWhiteSpace(txtTopText.Text) || (isDualPlate && string.IsNullOrWhiteSpace(txtBotText.Text))))
+            {
+                MessageBox.Show(isDualPlate ? "Lütfen üst ve alt yazı alanlarını doldurunuz." : "Lütfen yazı alanını doldurunuz.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Sepete Ekle";
+                dlg.ClientSize = new Size(340, 148);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false; dlg.MinimizeBox = false;
+                dlg.BackColor = UiCard;
+
+                RadioButton rbDuz = new RadioButton { Text = "Tek Renk (Düz)", Location = new Point(16, 16), AutoSize = true, Checked = !isDualPlate, Font = UiF(9f) };
+                RadioButton rbCift = new RadioButton { Text = "Çift Renk (Şeritli)", Location = new Point(156, 16), AutoSize = true, Checked = isDualPlate, Enabled = isDualPlate, Font = UiF(9f) };
+                Label lblQ = new Label { Text = "Adet / Set:", Location = new Point(16, 54), AutoSize = true, Font = UiF(9f) };
+                NumericUpDown numQ = new NumericUpDown { Location = new Point(110, 50), Size = new Size(80, 26), Minimum = 1, Maximum = 500, Value = 1, Font = UiF(9.5f) };
+                Button btnOk = new Button { Text = "Ekle", DialogResult = DialogResult.OK, Location = new Point(150, 98), Size = new Size(85, 32) };
+                Button btnCan = new Button { Text = "İptal", DialogResult = DialogResult.Cancel, Location = new Point(240, 98), Size = new Size(85, 32) };
+                dlg.Controls.AddRange(new Control[] { rbDuz, rbCift, lblQ, numQ, btnOk, btnCan });
+                dlg.AcceptButton = btnOk; dlg.CancelButton = btnCan;
+                if (dlg.ShowDialog(this) != DialogResult.OK) return;
+
+                bool twoColor = rbCift.Checked;
+                string c1 = ColorToHex(twoColor ? dualBotColor : flatBgColor);
+                string c2 = ColorToHex(twoColor ? dualTopColor : flatTextColor);
+                string c3 = twoColor ? (isDualTextCross ? "CROSS" : ColorToHex(dualTextColor)) : c2;
+                string cLbl = twoColor
+                    ? (GuessColorName(dualBotColor) + "-" + GuessColorName(dualTopColor) + " / " + (isDualTextCross ? "Çapraz" : GuessColorName(dualTextColor)))
+                    : (GuessColorName(flatBgColor) + " / " + GuessColorName(flatTextColor));
+                basketItems.Add(CaptureCurrentBasketItem(twoColor, (int)numQ.Value, c1, c2, c3, cLbl));
+                RefreshBasketUi(basketItems.Count - 1);
+                ShowToast(string.Format("Sepete eklendi ({0} kalem)", basketItems.Count));
+            }
+        }
+
+        private void LoadPrinterSlotsData(out bool[] checks, out Color[] colors, out string[] names)
+        {
+            checks = new bool[] { true, true, true, true };
+            colors = new Color[] { Color.FromArgb(250, 204, 21), Color.FromArgb(220, 38, 38), Color.FromArgb(17, 24, 39), Color.White };
+            names = new string[] { "Sarı", "Kırmızı", "Siyah", "Beyaz" };
+            try
+            {
+                string slotsFile = Path.Combine(GetUserSettingsDir(), "combinator_slots.txt");
+                if (File.Exists(slotsFile))
+                {
+                    string[] lines = File.ReadAllLines(slotsFile, Encoding.UTF8);
+                    for (int i = 0; i < Math.Min(4, lines.Length); i++)
+                    {
+                        string[] parts = lines[i].Split('|');
+                        if (parts.Length >= 3)
+                        {
+                            bool chk;
+                            if (bool.TryParse(parts[0], out chk)) checks[i] = chk;
+                            colors[i] = ColorTranslator.FromHtml(parts[1]);
+                            names[i] = parts[2];
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private void RefreshPrinterSlotChips()
+        {
+            bool[] checks; Color[] colors; string[] names;
+            LoadPrinterSlotsData(out checks, out colors, out names);
+            for (int i = 0; i < 4; i++)
+            {
+                if (printerSlotChips[i] == null) continue;
+                printerSlotChips[i].BackColor = colors[i];
+                printerSlotChips[i].Invalidate();
+                string hex = ColorToHex(colors[i]);
+                if (uiTips != null)
+                    uiTips.SetToolTip(printerSlotChips[i], string.Format("Yazıcı Slot {0}: {1} ({2})\nDeğiştirmek için tıklayın (4-Renk Komb. ile senkron).", i + 1, names[i], hex));
+            }
+            RefreshColorPresetsFromPrinterSlots(true);
+        }
+
+        private void OnPrinterSlotChipClick(int slotIdx)
+        {
+            bool[] checks; Color[] colors; string[] names;
+            LoadPrinterSlotsData(out checks, out colors, out names);
+            using (ColorDialog cd = new ColorDialog { Color = colors[slotIdx], FullOpen = true })
+            {
+                if (cd.ShowDialog(this) == DialogResult.OK)
+                {
+                    colors[slotIdx] = cd.Color;
+                    names[slotIdx] = GuessColorName(cd.Color);
+                    try
+                    {
+                        string dir = GetUserSettingsDir();
+                        if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                        string[] lines = new string[4];
+                        for (int i = 0; i < 4; i++)
+                            lines[i] = string.Format("{0}|{1}|{2}", checks[i], ColorToHex(colors[i]), names[i].Replace("|", " ").Trim());
+                        File.WriteAllLines(Path.Combine(dir, "combinator_slots.txt"), lines, Encoding.UTF8);
+                    }
+                    catch { }
+                    RefreshPrinterSlotChips();
+                }
+            }
+        }
+
+        private void RefreshColorTempButtonState()
+        {
+            EnsureColorTempOverridesLoaded();
+            if (btnColorTemp == null || cmbMaterial == null || cmbMaterial.SelectedItem == null) return;
+            string mat = cmbMaterial.SelectedItem.ToString().ToUpperInvariant();
+            int count = 0;
+            StringBuilder sb = new StringBuilder();
+            foreach (var kv in ColorTempOverrides)
+            {
+                if (kv.Key.StartsWith(mat + "|", StringComparison.OrdinalIgnoreCase) && kv.Value != null && kv.Value.Length >= 2)
+                {
+                    count++;
+                    string hex = kv.Key.Substring(mat.Length + 1);
+                    sb.AppendLine(string.Format("• {0}: İlk {1}°C / Devam {2}°C", hex, kv.Value[0], kv.Value[1]));
+                }
+            }
+            btnColorTemp.Text = (count > 0) ? "Renk Isısı*" : "Renk Isısı";
+            btnColorTemp.ForeColor = (count > 0) ? UiAccent : UiTextSoft;
+            string tip = (count > 0)
+                ? string.Format("{0} için {1} renkte özel sıcaklık aktif:\n{2}", mat, count, sb.ToString().TrimEnd())
+                : "Seçili malzeme için renk/slot bazlı özel nozül sıcaklığı (ilk katman / devam) ayarlar.";
+            uiTips.SetToolTip(btnColorTemp, tip);
+        }
+
+        private void ShowColorTempOverridesDialog()
+        {
+            EnsureColorTempOverridesLoaded();
+            string mat = (cmbMaterial != null && cmbMaterial.SelectedItem != null) ? cmbMaterial.SelectedItem.ToString() : "PLA";
+            int defInit, defNorm;
+            GetDefaultNozzleTemps(mat, out defInit, out defNorm);
+
+            List<string> hexList = new List<string>();
+            Action<string> addHex = h =>
+            {
+                if (string.IsNullOrEmpty(h)) return;
+                string norm = h.Trim().ToUpperInvariant();
+                if (!hexList.Contains(norm)) hexList.Add(norm);
+            };
+            Action<Color> addCol = c => addHex(ColorToHex(c));
+            bool[] sc; Color[] sCols; string[] sNames;
+            LoadPrinterSlotsData(out sc, out sCols, out sNames);
+            for (int si = 0; si < 4; si++) addCol(sCols[si]);
+
+            using (Form dlg = new Form())
+            {
+                dlg.Text = string.Format("Renk / Slot Bazlı Nozül Sıcaklığı ({0})", mat);
+                int rowH = 38;
+                int listH = Math.Max(120, Math.Min(320, hexList.Count * rowH + 12));
+                dlg.ClientSize = new Size(520, 125 + listH);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false; dlg.MinimizeBox = false;
+                dlg.BackColor = UiBg;
+
+                Label lblInfo = new Label
+                {
+                    Text = string.Format("{0} varsayılanı: İlk Katman {1}°C / Devam {2}°C. Sadece değiştirmek istediğiniz rengi işaretleyin:", mat, defInit, defNorm),
+                    Location = new Point(16, 14),
+                    Size = new Size(488, 34),
+                    Font = UiF(8.75f),
+                    ForeColor = UiTextSoft
+                };
+
+                Panel pnlRows = new Panel
+                {
+                    Location = new Point(16, 54),
+                    Size = new Size(488, listH),
+                    AutoScroll = true,
+                    BackColor = UiCard,
+                    BorderStyle = BorderStyle.FixedSingle
+                };
+
+                List<CheckBox> chkList = new List<CheckBox>();
+                List<NumericUpDown> numInitList = new List<NumericUpDown>();
+                List<NumericUpDown> numNormList = new List<NumericUpDown>();
+
+                Action<int, string> addRowToPanel = (rowIdx, hex) =>
+                {
+                    Color col = Color.White;
+                    try { col = ColorTranslator.FromHtml(hex); } catch { }
+                    string key = mat.ToUpperInvariant() + "|" + hex;
+                    int[] ov;
+                    bool hasOv = ColorTempOverrides.TryGetValue(key, out ov) && ov != null && ov.Length >= 2;
+                    int curInit = hasOv ? ov[0] : defInit;
+                    int curNorm = hasOv ? ov[1] : defNorm;
+
+                    int y = 8 + rowIdx * rowH - pnlRows.VerticalScroll.Value;
+                    CheckBox chk = new CheckBox { Text = "", Location = new Point(10, y + 6), Size = new Size(20, 20), Checked = hasOv };
+                    Panel sw = new Panel { Location = new Point(34, y + 4), Size = new Size(22, 22), BackColor = col, BorderStyle = BorderStyle.FixedSingle };
+                    Label lblCol = new Label { Text = string.Format("{0} ({1})", GuessColorName(col), hex), Location = new Point(64, y + 6), Size = new Size(155, 20), Font = UiF(8.75f, true), ForeColor = UiText };
+                    Label lblL1 = new Label { Text = "İlk:", Location = new Point(224, y + 6), Size = new Size(26, 20), Font = UiF(8.5f), ForeColor = UiMuted };
+                    NumericUpDown nInit = new NumericUpDown { Location = new Point(252, y + 3), Size = new Size(64, 24), Minimum = 170, Maximum = 290, Value = Math.Max(170, Math.Min(290, curInit)), Enabled = hasOv, Font = UiF(8.75f) };
+                    Label lblL2 = new Label { Text = "Devam:", Location = new Point(324, y + 6), Size = new Size(46, 20), Font = UiF(8.5f), ForeColor = UiMuted };
+                    NumericUpDown nNorm = new NumericUpDown { Location = new Point(372, y + 3), Size = new Size(64, 24), Minimum = 170, Maximum = 290, Value = Math.Max(170, Math.Min(290, curNorm)), Enabled = hasOv, Font = UiF(8.75f) };
+                    Label lblC = new Label { Text = "°C", Location = new Point(440, y + 6), Size = new Size(24, 20), Font = UiF(8.5f), ForeColor = UiMuted };
+
+                    chk.CheckedChanged += (s, e) => { nInit.Enabled = chk.Checked; nNorm.Enabled = chk.Checked; };
+                    pnlRows.Controls.AddRange(new Control[] { chk, sw, lblCol, lblL1, nInit, lblL2, nNorm, lblC });
+                    chkList.Add(chk);
+                    numInitList.Add(nInit);
+                    numNormList.Add(nNorm);
+                };
+
+                for (int i = 0; i < hexList.Count; i++) addRowToPanel(i, hexList[i]);
+
+                int btnY = 68 + listH;
+                Button btnAddColor = new Button { Text = "Renk Ekle...", Location = new Point(16, btnY), Size = new Size(100, 34), Font = UiF(8.75f) };
+                Button btnReset = new Button { Text = "Tümünü Sıfırla", Location = new Point(122, btnY), Size = new Size(116, 34), Font = UiF(8.75f) };
+                Button btnSave = new Button { Text = "Kaydet", Location = new Point(316, btnY), Size = new Size(96, 34), DialogResult = DialogResult.OK, Font = UiF(9f, true) };
+                Button btnCancel = new Button { Text = "İptal", Location = new Point(418, btnY), Size = new Size(86, 34), DialogResult = DialogResult.Cancel };
+
+                btnAddColor.Click += (s, e) =>
+                {
+                    using (ColorDialog cd = new ColorDialog { FullOpen = true })
+                    {
+                        if (cd.ShowDialog(dlg) == DialogResult.OK)
+                        {
+                            string newHex = ColorToHex(cd.Color).ToUpperInvariant();
+                            if (!hexList.Contains(newHex))
+                            {
+                                hexList.Add(newHex);
+                                addRowToPanel(hexList.Count - 1, newHex);
+                            }
+                            int idx = hexList.IndexOf(newHex);
+                            if (idx >= 0 && idx < chkList.Count) chkList[idx].Checked = true;
+                        }
+                    }
+                };
+
+                btnReset.Click += (s, e) =>
+                {
+                    for (int i = 0; i < chkList.Count; i++)
+                    {
+                        chkList[i].Checked = false;
+                        numInitList[i].Value = defInit;
+                        numNormList[i].Value = defNorm;
+                    }
+                };
+
+                dlg.Controls.AddRange(new Control[] { lblInfo, pnlRows, btnAddColor, btnReset, btnSave, btnCancel });
+                dlg.AcceptButton = btnSave;
+                dlg.CancelButton = btnCancel;
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    for (int i = 0; i < hexList.Count; i++)
+                    {
+                        string key = mat.ToUpperInvariant() + "|" + hexList[i];
+                        if (chkList[i].Checked)
+                            ColorTempOverrides[key] = new int[] { (int)numInitList[i].Value, (int)numNormList[i].Value };
+                        else
+                            ColorTempOverrides.Remove(key);
+                    }
+                    SaveColorTempOverrides();
+                    RefreshColorTempButtonState();
+                }
+            }
+        }
+
+        private void ShowColorCombinatorDialog()
+        {
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "4-Renk Akıllı Kombinasyon Üretici";
+                dlg.ClientSize = new Size(820, 480);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false; dlg.MinimizeBox = false;
+                dlg.BackColor = UiBg;
+
+                Color[] slotColors = { Color.FromArgb(250, 204, 21), Color.FromArgb(220, 38, 38), Color.FromArgb(17, 24, 39), Color.White };
+                string[] slotNames = { "Sarı", "Kırmızı", "Siyah", "Beyaz" };
+                bool[] slotChecked = { true, true, true, true };
+                string slotsFile = Path.Combine(GetUserSettingsDir(), "combinator_slots.txt");
+                try
+                {
+                    if (File.Exists(slotsFile))
+                    {
+                        string[] lines = File.ReadAllLines(slotsFile, Encoding.UTF8);
+                        for (int i = 0; i < Math.Min(4, lines.Length); i++)
+                        {
+                            string[] parts = lines[i].Split('|');
+                            if (parts.Length >= 3)
+                            {
+                                bool chk;
+                                if (bool.TryParse(parts[0], out chk)) slotChecked[i] = chk;
+                                slotColors[i] = ColorTranslator.FromHtml(parts[1]);
+                                slotNames[i] = parts[2];
+                            }
+                        }
+                    }
+                }
+                catch { }
+
+                CheckBox[] slotChecks = new CheckBox[4];
+                Button[] slotBtns = new Button[4];
+                TextBox[] slotTxts = new TextBox[4];
+
+                Action saveSlots = () =>
+                {
+                    try
+                    {
+                        string[] lines = new string[4];
+                        for (int i = 0; i < 4; i++)
+                            lines[i] = string.Format("{0}|{1}|{2}", slotChecks[i].Checked, ColorToHex(slotColors[i]), slotTxts[i].Text.Replace("|", " ").Trim());
+                        File.WriteAllLines(slotsFile, lines, Encoding.UTF8);
+                        RefreshPrinterSlotChips();
+                    }
+                    catch { }
+                };
+
+                for (int i = 0; i < 4; i++)
+                {
+                    int idx = i;
+                    int y = 16 + i * 34;
+                    slotChecks[i] = new CheckBox { Text = string.Format("Slot {0}", i + 1), Location = new Point(16, y + 4), Size = new Size(68, 22), Checked = slotChecked[i], Font = UiF(9f) };
+                    slotBtns[i] = new Button { Location = new Point(90, y), Size = new Size(34, 26), BackColor = slotColors[i], FlatStyle = FlatStyle.Flat };
+                    slotTxts[i] = new TextBox { Text = slotNames[i], Location = new Point(132, y + 2), Size = new Size(100, 24), Font = UiF(9f) };
+                    slotChecks[i].CheckedChanged += (s, e) => saveSlots();
+                    slotTxts[i].TextChanged += (s, e) => saveSlots();
+                    slotBtns[i].Click += (s, e) =>
+                    {
+                        using (ColorDialog cd = new ColorDialog { Color = slotColors[idx], FullOpen = true })
+                        {
+                            if (cd.ShowDialog(dlg) == DialogResult.OK)
+                            {
+                                slotColors[idx] = cd.Color;
+                                slotBtns[idx].BackColor = cd.Color;
+                                slotTxts[idx].Text = GuessColorName(cd.Color);
+                                saveSlots();
+                            }
+                        }
+                    };
+                    dlg.Controls.AddRange(new Control[] { slotChecks[i], slotBtns[i], slotTxts[i] });
+                }
+
+                CheckBox chkTwoColor = new CheckBox { Text = "Çift Renkli (tekrarsız)", Location = new Point(256, 20), AutoSize = true, Checked = true, Font = UiF(9f) };
+                CheckBox chkTwoColCross = new CheckBox { Text = "Çift Yazı: Çapraz", Location = new Point(392, 108), AutoSize = true, Checked = isDualTextCross, Font = UiF(8.5f) };
+                dlg.Controls.Add(chkTwoColCross);
+                CheckBox chkSolidContrast = new CheckBox { Text = "Düz Zemin + Kontrast Yazı", Location = new Point(256, 48), AutoSize = true, Checked = true, Font = UiF(9f) };
+                CheckBox chkFilterDark = new CheckBox { Text = "Düşük kontrastlıları gizle (isteğe bağlı)", Location = new Point(256, 76), AutoSize = true, Checked = false, Font = UiF(8.75f) };
+                Label lblQty = new Label { Text = "Her biri adet:", Location = new Point(256, 110), AutoSize = true, Font = UiF(9f) };
+                NumericUpDown numQty = new NumericUpDown { Location = new Point(350, 106), Size = new Size(70, 24), Minimum = 1, Maximum = 200, Value = 1, Font = UiF(9f) };
+                Button btnBuildList = new Button { Text = "Kombinasyonları Üret", Location = new Point(16, 158), Size = new Size(240, 32), Font = UiF(9f, true) };
+                Button btnClearCombos = new Button { Text = "Kombinasyonları Kaldır", Location = new Point(264, 158), Size = new Size(240, 32), Font = UiF(9f) };
+                dlg.Controls.Add(btnClearCombos);
+                Panel pnlComboList = new Panel
+                {
+                    Location = new Point(16, 198),
+                    Size = new Size(488, 224),
+                    BackColor = UiCard,
+                    BorderStyle = BorderStyle.FixedSingle
+                };
+                VScrollBar vScroll = new VScrollBar
+                {
+                    Dock = DockStyle.Right,
+                    Minimum = 0,
+                    Maximum = 0,
+                    SmallChange = 30,
+                    LargeChange = 120,
+                    Visible = false
+                };
+                Panel pnlComboInner = new Panel
+                {
+                    Location = new Point(0, 0),
+                    Size = new Size(468, 222),
+                    BackColor = UiCard
+                };
+                pnlComboList.Controls.Add(pnlComboInner);
+                pnlComboList.Controls.Add(vScroll);
+
+                Action syncScrollLayout = () =>
+                {
+                    int totalH = pnlComboInner.Height;
+                    int viewH = pnlComboList.ClientSize.Height;
+                    if (totalH > viewH)
+                    {
+                        vScroll.Visible = true;
+                        vScroll.Minimum = 0;
+                        vScroll.LargeChange = viewH;
+                        vScroll.SmallChange = 30;
+                        vScroll.Maximum = totalH - 1;
+                        int maxVal = Math.Max(0, totalH - viewH);
+                        if (vScroll.Value > maxVal) vScroll.Value = maxVal;
+                        pnlComboInner.Top = -vScroll.Value;
+                    }
+                    else
+                    {
+                        vScroll.Visible = false;
+                        vScroll.Value = 0;
+                        pnlComboInner.Top = 0;
+                    }
+                };
+                vScroll.ValueChanged += (s, e) =>
+                {
+                    int maxVal = Math.Max(0, pnlComboInner.Height - pnlComboList.ClientSize.Height);
+                    int val = Math.Max(0, Math.Min(maxVal, vScroll.Value));
+                    pnlComboInner.Top = -val;
+                };
+                Action<int> handleWheel = delta =>
+                {
+                    if (!vScroll.Visible) return;
+                    int maxVal = Math.Max(0, pnlComboInner.Height - pnlComboList.ClientSize.Height);
+                    int step = (delta > 0) ? -30 : 30;
+                    int next = Math.Max(0, Math.Min(maxVal, vScroll.Value + step));
+                    vScroll.Value = next;
+                };
+                pnlComboList.MouseWheel += (s, e) => handleWheel(e.Delta);
+                pnlComboInner.MouseWheel += (s, e) => handleWheel(e.Delta);
+
+                Button btnSelectAll = new Button { Text = "Tümünü Seç", Location = new Point(16, 432), Size = new Size(110, 34), Font = UiF(8.75f) };
+                Button btnDeselectAll = new Button { Text = "Seçimi Bırak", Location = new Point(132, 432), Size = new Size(110, 34), Font = UiF(8.75f) };
+                Button btnAddSel = new Button { Text = "Seçilenleri Sepete Ekle", Location = new Point(250, 432), Size = new Size(168, 34), DialogResult = DialogResult.OK, Font = UiF(9f, true) };
+                Button btnClose = new Button { Text = "Kapat", Location = new Point(424, 432), Size = new Size(80, 34), DialogResult = DialogResult.Cancel };
+
+                List<BasketItem> generated = new List<BasketItem>();
+                List<bool> checkedFlags = new List<bool>();
+                List<CheckBox> rowChecks = new List<CheckBox>();
+                List<NumericUpDown> rowQtyNums = new List<NumericUpDown>();
+                Action onRowChanged = null;
+
+                Action<BasketItem> addComboRow = item =>
+                {
+                    int idx = generated.Count;
+                    generated.Add(item);
+                    checkedFlags.Add(true);
+                    int y = 4 + idx * 30;
+
+                    CheckBox chk = new CheckBox { Text = "", Location = new Point(8, y + 6), Size = new Size(18, 18), Checked = true };
+                    Panel sw = new Panel { Location = new Point(30, y + 4), Size = new Size(20, 20), BackColor = UiCard };
+                    Color c1 = ColorTranslator.FromHtml(item.Color1Hex);
+                    Color c2 = ColorTranslator.FromHtml(item.Color2Hex);
+                    bool twoCol = item.IsTwoColorBody;
+                    sw.Paint += (s, pe) => DrawColorSwatch(pe.Graphics, 0, 0, 20, twoCol, c1, c2);
+
+                    string txt = (twoCol ? "[Çift Renk] " : "[Düz] ") + item.ColorLabel;
+                    Label lbl = new Label
+                    {
+                        Text = txt,
+                        Location = new Point(56, y + 6),
+                        Size = new Size(322, 18),
+                        Font = UiF(8.75f),
+                        ForeColor = UiText,
+                        UseMnemonic = false,
+                        AutoEllipsis = true,
+                        Cursor = Cursors.Hand
+                    };
+                    NumericUpDown nq = new NumericUpDown
+                    {
+                        Location = new Point(382, y + 3),
+                        Size = new Size(56, 24),
+                        Minimum = 1,
+                        Maximum = 200,
+                        Value = numQty.Value,
+                        Font = UiF(8.75f)
+                    };
+                    Label lblAd = new Label { Text = "ad.", Location = new Point(440, y + 6), Size = new Size(22, 18), Font = UiF(8f), ForeColor = UiMuted };
+
+                    chk.CheckedChanged += (s, e) =>
+                    {
+                        checkedFlags[idx] = chk.Checked;
+                        nq.Enabled = chk.Checked;
+                        if (onRowChanged != null) onRowChanged();
+                    };
+                    lbl.Click += (s, e) => { chk.Checked = !chk.Checked; };
+                    lbl.MouseWheel += (s, e) => handleWheel(e.Delta);
+                    sw.MouseWheel += (s, e) => handleWheel(e.Delta);
+                    chk.MouseWheel += (s, e) => handleWheel(e.Delta);
+                    nq.MouseWheel += (s, e) => { var hm = e as HandledMouseEventArgs; if (hm != null) hm.Handled = true; handleWheel(e.Delta); };
+
+                    pnlComboInner.Controls.AddRange(new Control[] { chk, sw, lbl, nq, lblAd });
+                    rowChecks.Add(chk);
+                    rowQtyNums.Add(nq);
+                };
+
+                Action rebuildCombos = () =>
+                {
+                    pnlComboInner.SuspendLayout();
+                    pnlComboInner.Controls.Clear();
+                    pnlComboInner.Top = 0;
+                    vScroll.Value = 0;
+                    generated.Clear();
+                    checkedFlags.Clear();
+                    rowChecks.Clear();
+                    rowQtyNums.Clear();
+                    List<int> active = new List<int>();
+                    for (int i = 0; i < 4; i++) if (slotChecks[i].Checked) active.Add(i);
+
+                    List<BasketItem> solidList = new List<BasketItem>();
+                    if (chkSolidContrast.Checked)
+                    {
+                        for (int i = 0; i < active.Count; i++)
+                        {
+                            for (int j = 0; j < active.Count; j++)
+                            {
+                                if (i == j) continue;
+                                int a = active[i], b = active[j];
+                                if (chkFilterDark.Checked && RelLuminance(slotColors[a]) < 0.08 && RelLuminance(slotColors[b]) < 0.08) continue;
+                                if (chkFilterDark.Checked && ContrastRatio(slotColors[a], slotColors[b]) < 2.5) continue;
+                                string lbl = slotTxts[a].Text.Trim() + " zemin / " + slotTxts[b].Text.Trim() + " yazı";
+                                solidList.Add(CaptureCurrentBasketItem(false, (int)numQty.Value, ColorToHex(slotColors[a]), ColorToHex(slotColors[b]), ColorToHex(slotColors[b]), lbl));
+                            }
+                        }
+                        solidList.Sort((x, y) => ContrastRatio(ColorTranslator.FromHtml(y.Color1Hex), ColorTranslator.FromHtml(y.Color2Hex))
+                            .CompareTo(ContrastRatio(ColorTranslator.FromHtml(x.Color1Hex), ColorTranslator.FromHtml(x.Color2Hex))));
+                    }
+
+                    List<BasketItem> twoColList = new List<BasketItem>();
+                    if (chkTwoColor.Checked)
+                    {
+                        for (int i = 0; i < active.Count; i++)
+                        {
+                            for (int j = i + 1; j < active.Count; j++)
+                            {
+                                int a = active[i], b = active[j];
+                                if (chkFilterDark.Checked && RelLuminance(slotColors[a]) < 0.08 && RelLuminance(slotColors[b]) < 0.08) continue;
+                                if (chkFilterDark.Checked && ContrastRatio(slotColors[a], slotColors[b]) < 1.04) continue;
+                                string c3Hex;
+                                string lbl;
+                                if (chkTwoColCross.Checked && currentMode != GeneratorMode.SiraliKlips)
+                                {
+                                    c3Hex = "CROSS";
+                                    lbl = slotTxts[a].Text.Trim() + "-" + slotTxts[b].Text.Trim() + " / Çapraz";
+                                }
+                                else
+                                {
+                                    string dtHex = ColorToHex(dualTextColor);
+                                    int bestSlotIdx = -1;
+                                    for (int k = 0; k < active.Count; k++)
+                                    {
+                                        if (string.Equals(ColorToHex(slotColors[active[k]]), dtHex, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            bestSlotIdx = active[k];
+                                            break;
+                                        }
+                                    }
+                                    if (bestSlotIdx < 0)
+                                    {
+                                        double bestScore = -1.0;
+                                        for (int k = 0; k < active.Count; k++)
+                                        {
+                                            int sIdx = active[k];
+                                            double sc = Math.Min(ContrastRatio(slotColors[a], slotColors[sIdx]), ContrastRatio(slotColors[b], slotColors[sIdx]));
+                                            if (sc > bestScore) { bestScore = sc; bestSlotIdx = sIdx; }
+                                        }
+                                    }
+                                    if (bestSlotIdx < 0) bestSlotIdx = b;
+                                    c3Hex = ColorToHex(slotColors[bestSlotIdx]);
+                                    lbl = slotTxts[a].Text.Trim() + "-" + slotTxts[b].Text.Trim() + " / " + slotTxts[bestSlotIdx].Text.Trim();
+                                }
+                                twoColList.Add(CaptureCurrentBasketItem(true, (int)numQty.Value, ColorToHex(slotColors[a]), ColorToHex(slotColors[b]), c3Hex, lbl));
+                            }
+                        }
+                        twoColList.Sort((x, y) => ContrastRatio(ColorTranslator.FromHtml(y.Color1Hex), ColorTranslator.FromHtml(y.Color2Hex))
+                            .CompareTo(ContrastRatio(ColorTranslator.FromHtml(x.Color1Hex), ColorTranslator.FromHtml(x.Color2Hex))));
+                    }
+
+                    foreach (var it in solidList) addComboRow(it);
+                    foreach (var it in twoColList) addComboRow(it);
+                    pnlComboInner.Height = Math.Max(pnlComboList.ClientSize.Height, 8 + generated.Count * 30);
+                    pnlComboInner.ResumeLayout();
+                    syncScrollLayout();
+                };
+                numQty.ValueChanged += (s, e) =>
+                {
+                    foreach (var nq in rowQtyNums) nq.Value = numQty.Value;
+                };
+                btnBuildList.Click += (s, e) => rebuildCombos();
+                chkTwoColCross.CheckedChanged += (s, e) => { rebuildCombos(); if (onRowChanged != null) onRowChanged(); };
+                btnClearCombos.Click += (s, e) =>
+                {
+                    generated.Clear();
+                    checkedFlags.Clear();
+                    rowChecks.Clear();
+                    rowQtyNums.Clear();
+                    pnlComboInner.Controls.Clear();
+                    pnlComboInner.Height = pnlComboList.ClientSize.Height;
+                    syncScrollLayout();
+                    if (onRowChanged != null) onRowChanged();
+                };
+                rebuildCombos();
+
+                Label lblMultiTitle = new Label
+                {
+                    Text = "Çoklu İsim / Numara Listesi",
+                    Location = new Point(522, 16),
+                    Size = new Size(184, 18),
+                    Font = UiF(9f, true),
+                    ForeColor = UiText,
+                    BackColor = UiBg
+                };
+                ModernButton btnMultiHelp = UiButton(dlg, "Nasıl yapılır?", "", ButtonKind.Secondary, 710, 12, 94, 24);
+                btnMultiHelp.Font = UiF(8f, true);
+                btnMultiHelp.Click += (s, e) =>
+                {
+                    string helpMsg =
+                        "Her satıra bir iş yazılır. Yazılan her satır, solda işaretli tüm renk kombinasyonlarıyla çarpılarak sepete eklenir.\n\n" +
+                        "1) ÜST | ALT formatı:\n" +
+                        "   İsimli klips (ana mod Marka Tipi seçiliyse Marka klipsi) olarak işlenir.\n" +
+                        "   Örnek:  AHMET YILMAZ | 0532 111 22 33\n\n" +
+                        "2) 01-10 formatı:\n" +
+                        "   Sıralı numara aralığı olarak işlenir (01'den 10'a kadar).\n\n" +
+                        "3) Tek kelime / numara (DİŞİ, ERKEK, 07 vb.):\n" +
+                        "   Sıralı tek etiket olarak işlenir.\n\n" +
+                        "4) Liste boş bırakılırsa veya değiştirilmezse:\n" +
+                        "   Ana ekrandaki mevcut yazı kullanılır (varsayılan olarak ana ekrandaki yazı kutuya dolu gelir).";
+                    MessageBox.Show(dlg, helpMsg, "Çoklu Liste Nasıl Kullanılır?", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                };
+                Label lblMultiHint = new Label
+                {
+                    Text = "Örnek:  AHMET YILMAZ | 0532 111 22 33\n             01-10   veya   DİŞİ",
+                    Location = new Point(522, 36),
+                    Size = new Size(282, 30),
+                    Font = UiF(8f),
+                    ForeColor = UiMuted,
+                    BackColor = UiBg
+                };
+                string defMulti;
+                if (currentMode == GeneratorMode.SiraliKlips)
+                {
+                    defMulti = string.Format("{0:D2}-{1:D2}", (int)numSeqStart.Value, (int)numSeqEnd.Value);
+                }
+                else
+                {
+                    string tt0 = txtTopText != null ? txtTopText.Text.Trim() : "";
+                    string bb0 = txtBotText != null ? txtBotText.Text.Trim() : "";
+                    defMulti = (tt0.Length > 0 || bb0.Length > 0) ? (tt0 + " | " + bb0) : "";
+                }
+                TextBox txtMultiNames = new TextBox
+                {
+                    Multiline = true,
+                    ScrollBars = ScrollBars.Vertical,
+                    AcceptsReturn = true,
+                    WordWrap = false,
+                    Location = new Point(522, 70),
+                    Size = new Size(282, 326),
+                    Font = UiF(9.5f),
+                    ForeColor = UiText,
+                    BackColor = UiCard,
+                    BorderStyle = BorderStyle.FixedSingle,
+                    Text = defMulti
+                };
+                CheckBox chkMultiTurkish = new CheckBox
+                {
+                    Text = "Türkçe harf desteği (Ğ, Ş, Ç, İ, Ö, Ü)",
+                    Location = new Point(522, 404),
+                    Size = new Size(282, 22),
+                    Font = UiF(8.75f, true),
+                    ForeColor = UiText,
+                    BackColor = UiBg,
+                    Checked = (chkSoftG != null && chkSoftG.Checked)
+                };
+                dlg.Controls.Add(chkMultiTurkish);
+                Label lblMultiCount = new Label
+                {
+                    Text = "",
+                    Location = new Point(522, 434),
+                    Size = new Size(282, 20),
+                    Font = UiF(8.5f, true),
+                    ForeColor = UiMuted,
+                    BackColor = UiBg
+                };
+                Action updateMultiCount = () =>
+                {
+                    int lineCnt = 0;
+                    foreach (string rl in txtMultiNames.Text.Replace("\r", "").Split('\n'))
+                        if (rl.Trim().Length > 0) lineCnt++;
+                    int selColorCnt = 0;
+                    for (int k = 0; k < checkedFlags.Count; k++) if (checkedFlags[k]) selColorCnt++;
+                    int jobs = Math.Max(1, lineCnt) * selColorCnt;
+                    lblMultiCount.Text = string.Format("{0} satır × {1} renk = {2} sepet kalemi", Math.Max(1, lineCnt), selColorCnt, jobs);
+                };
+                onRowChanged = updateMultiCount;
+                txtMultiNames.TextChanged += (s, e) => updateMultiCount();
+                btnSelectAll.Click += (s, e) => { foreach (var ch in rowChecks) ch.Checked = true; updateMultiCount(); };
+                btnDeselectAll.Click += (s, e) => { foreach (var ch in rowChecks) ch.Checked = false; updateMultiCount(); };
+                btnBuildList.Click += (s, e) => updateMultiCount();
+                updateMultiCount();
+
+                dlg.Controls.AddRange(new Control[] { chkTwoColor, chkSolidContrast, chkFilterDark, lblQty, numQty, btnBuildList, pnlComboList, btnSelectAll, btnDeselectAll, btnAddSel, btnClose, lblMultiTitle, lblMultiHint, txtMultiNames, lblMultiCount });
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    List<string> rawLines = new List<string>();
+                    foreach (string rl in txtMultiNames.Text.Replace("\r", "").Split('\n'))
+                    {
+                        string tr = rl.Trim();
+                        if (tr.Length > 0) rawLines.Add(tr);
+                    }
+                    List<BasketItem> newItems = new List<BasketItem>();
+                    bool useSoftG = chkMultiTurkish.Checked;
+                    if (chkSoftG != null) chkSoftG.Checked = useSoftG;
+                    if (rawLines.Count == 0)
+                    {
+                        for (int i = 0; i < checkedFlags.Count; i++)
+                        {
+                            if (checkedFlags[i] && i < generated.Count)
+                            {
+                                generated[i].Quantity = (i < rowQtyNums.Count) ? (int)rowQtyNums[i].Value : (int)numQty.Value;
+                                newItems.Add(generated[i]);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        foreach (string line in rawLines)
+                        {
+                            int bar = line.IndexOf('|');
+                            for (int i = 0; i < checkedFlags.Count; i++)
+                            {
+                                if (!checkedFlags[i] || i >= generated.Count) continue;
+                                var baseIt = generated[i];
+                                int rowQty = (i < rowQtyNums.Count) ? (int)rowQtyNums[i].Value : (int)numQty.Value;
+                                var copy = CaptureCurrentBasketItem(baseIt.IsTwoColorBody, rowQty, baseIt.Color1Hex, baseIt.Color2Hex, baseIt.Color3Hex, baseIt.ColorLabel);
+                                copy.UseTurkishFix = useSoftG;
+                                if (bar >= 0)
+                                {
+                                    string tPart = line.Substring(0, bar).Trim();
+                                    string bPart = line.Substring(bar + 1).Trim();
+                                    copy.Mode = (currentMode == GeneratorMode.MarkaTipi) ? GeneratorMode.MarkaTipi : GeneratorMode.IsimliKlips;
+                                    copy.TopText = ProcessTextWithSoftG(tPart, useSoftG);
+                                    copy.BotText = ProcessTextWithSoftG(bPart, useSoftG);
+                                }
+                                else
+                                {
+                                    copy.Mode = GeneratorMode.SiraliKlips;
+                                    copy.SeqIncludeGender = false;
+                                    System.Text.RegularExpressions.Match rm = System.Text.RegularExpressions.Regex.Match(line, @"^(\d{1,3})\s*-\s*(\d{1,3})$");
+                                    int ra, rb;
+                                    if (rm.Success && int.TryParse(rm.Groups[1].Value, out ra) && int.TryParse(rm.Groups[2].Value, out rb) && rb >= ra && rb - ra < 500)
+                                    {
+                                        copy.SeqStart = ra;
+                                        copy.SeqEnd = rb;
+                                        copy.TopText = "";
+                                    }
+                                    else
+                                    {
+                                        copy.SeqStart = 1;
+                                        copy.SeqEnd = 0;
+                                        copy.TopText = ProcessTextWithSoftG(line, useSoftG);
+                                    }
+                                }
+                                newItems.Add(copy);
+                            }
+                        }
+                    }
+                    if (newItems.Count > 0)
+                    {
+                        if (basketItems.Count > 0)
+                        {
+                            HashSet<string> mergedCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            foreach (var bi in basketItems)
+                            {
+                                if (!string.IsNullOrEmpty(bi.Color1Hex)) mergedCols.Add(bi.Color1Hex.Trim());
+                                if (!string.IsNullOrEmpty(bi.Color2Hex)) mergedCols.Add(bi.Color2Hex.Trim());
+                                if ((bi.IsTwoColorBody || bi.Mode == GeneratorMode.SiraliKlips) && !string.IsNullOrEmpty(bi.Color3Hex) && !string.Equals(bi.Color3Hex.Trim(), "CROSS", StringComparison.OrdinalIgnoreCase)) mergedCols.Add(bi.Color3Hex.Trim());
+                            }
+                            foreach (var bi in newItems)
+                            {
+                                if (!string.IsNullOrEmpty(bi.Color1Hex)) mergedCols.Add(bi.Color1Hex.Trim());
+                                if (!string.IsNullOrEmpty(bi.Color2Hex)) mergedCols.Add(bi.Color2Hex.Trim());
+                                if ((bi.IsTwoColorBody || bi.Mode == GeneratorMode.SiraliKlips) && !string.IsNullOrEmpty(bi.Color3Hex) && !string.Equals(bi.Color3Hex.Trim(), "CROSS", StringComparison.OrdinalIgnoreCase)) mergedCols.Add(bi.Color3Hex.Trim());
+                            }
+                            if (mergedCols.Count > 4)
+                            {
+                                var ans = MessageBox.Show(this,
+                                    string.Format("Sepette önceki işten kalan kalemlerle birlikte toplam {0} farklı renk oluşuyor (Snapmaker U1 en fazla 4 renk destekler).\n\nEski sepet temizlenip yalnızca bu {1} yeni kalem eklensin mi?",
+                                        mergedCols.Count, newItems.Count),
+                                    "Sepet Renk Sınırı", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                                if (ans == DialogResult.Cancel) return;
+                                if (ans == DialogResult.Yes) basketItems.Clear();
+                            }
+                        }
+                        basketItems.AddRange(newItems);
+                        RefreshBasketUi(basketItems.Count - 1);
+                        SetBasketDrawer(true);
+                    }
+                }
+            }
+        }
+
+        private static List<string> CollectBasketUniqueColors(List<BasketItem> items)
+        {
+            List<string> list = new List<string>();
+            Action<string> add = h =>
+            {
+                string norm = string.IsNullOrEmpty(h) ? "#FFFFFF" : h.Trim().ToUpperInvariant();
+                if (!list.Contains(norm)) list.Add(norm);
+            };
+            foreach (var bi in items)
+            {
+                add(bi.Color1Hex);
+                add(bi.Color2Hex);
+                if ((bi.IsTwoColorBody || bi.Mode == GeneratorMode.SiraliKlips) &&
+                    !string.IsNullOrEmpty(bi.Color3Hex) &&
+                    !string.Equals(bi.Color3Hex.Trim(), "CROSS", StringComparison.OrdinalIgnoreCase))
+                    add(bi.Color3Hex);
+            }
+            return list;
+        }
+
+        private string SnapHexToSlots(string hex, Color[] slotCols, string[] slotHexes)
+        {
+            if (string.IsNullOrEmpty(hex)) return slotHexes[0];
+            string norm = hex.Trim().ToUpperInvariant();
+            if (string.Equals(norm, "CROSS", StringComparison.OrdinalIgnoreCase)) return "CROSS";
+            for (int i = 0; i < slotHexes.Length; i++)
+                if (string.Equals(slotHexes[i], norm, StringComparison.OrdinalIgnoreCase)) return slotHexes[i];
+            try
+            {
+                Color c = ColorTranslator.FromHtml(norm);
+                int best = 0;
+                double bestD = double.MaxValue;
+                for (int i = 0; i < slotCols.Length; i++)
+                {
+                    double dr = c.R - slotCols[i].R, dg = c.G - slotCols[i].G, db = c.B - slotCols[i].B;
+                    double d = dr * dr + dg * dg + db * db;
+                    if (d < bestD) { bestD = d; best = i; }
+                }
+                return slotHexes[best];
+            }
+            catch { return slotHexes[0]; }
+        }
+
+        private void BtnGenerateBasket_Click(object sender, EventArgs e)
+        {
+            if (basketItems.Count == 0)
+            {
+                MessageBox.Show("Sepet boş. Önce '+ Sepete' veya '4-Renk Kombinasyon' ile klips ekleyin.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            var uCols = CollectBasketUniqueColors(basketItems);
+            if (uCols.Count > 4)
+            {
+                var ans = MessageBox.Show(this,
+                    string.Format("Sepette {0} farklı renk tonu var:\n{1}\n\nSnapmaker U1 en fazla 4 renk destekler.\nTüm kalemler üstteki Yazıcı Slotları (E1–E4)'ndaki en yakın 4 renge eşitlenip devam edilsin mi?",
+                        uCols.Count, string.Join(", ", uCols.ToArray())),
+                    "4-Renk Slot Eşitleme", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                if (ans != DialogResult.Yes) return;
+                bool[] sc; Color[] sCols; string[] sNames;
+                LoadPrinterSlotsData(out sc, out sCols, out sNames);
+                string[] sHexes = new string[4];
+                for (int i = 0; i < 4; i++) sHexes[i] = ColorToHex(sCols[i]).ToUpperInvariant();
+                foreach (var bi in basketItems)
+                {
+                    bi.Color1Hex = SnapHexToSlots(bi.Color1Hex, sCols, sHexes);
+                    bi.Color2Hex = SnapHexToSlots(bi.Color2Hex, sCols, sHexes);
+                    if (!string.IsNullOrEmpty(bi.Color3Hex))
+                        bi.Color3Hex = SnapHexToSlots(bi.Color3Hex, sCols, sHexes);
+                }
+                RefreshBasketUi(lstBasket != null ? lstBasket.SelectedIndex : -1);
+            }
+            string bakPath = selectedBakPath;
+            if (!File.Exists(bakPath))
+            {
+                MessageBox.Show("Şablon 3MF dosyası bulunamadı.", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return;
+            }
+            using (SaveFileDialog sfd = new SaveFileDialog())
+            {
+                sfd.Filter = "3MF Proje Dosyası (*.3mf)|*.3mf";
+                sfd.Title = "Sepet 3MF Dosyasını Kaydet";
+                sfd.InitialDirectory = Path.GetDirectoryName(Application.ExecutablePath);
+                int totalKlips = 0;
+                HashSet<string> basketHeights = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var it in basketItems)
+                {
+                    double nh = NormalizeModelHeightMm(it.ModelHeightMm);
+                    basketHeights.Add((Math.Abs(nh - 4.50) < 0.05 ? "4.5" : nh.ToString("0", CultureInfo.InvariantCulture)) + "MM");
+                    if (it.Mode == GeneratorMode.SiraliKlips)
+                    {
+                        int n;
+                        if (it.SeqCustomLabels != null && it.SeqCustomLabels.Count > 0) n = it.SeqCustomLabels.Count;
+                        else if (it.SeqStart > it.SeqEnd && !string.IsNullOrEmpty(it.TopText)) n = 1;
+                        else n = Math.Max(1, it.SeqEnd - it.SeqStart + 1) + (it.SeqIncludeGender ? 2 : 0);
+                        totalKlips += n * Math.Max(1, it.Quantity);
+                    }
+                    else totalKlips += Math.Max(1, it.Quantity);
+                }
+                string basketHTag = (basketHeights.Count == 1) ? System.Linq.Enumerable.First(basketHeights) : "Karisik";
+                sfd.FileName = string.Format("Sepet_Klipsler_{0}_{1}.3mf", totalKlips, basketHTag);
+                if (sfd.ShowDialog(this) != DialogResult.OK) return;
+
+                string outPath = sfd.FileName;
+                var itemsCopy = new List<BasketItem>(basketItems);
+                btnGenerate.Enabled = false;
+                System.Threading.ThreadPool.QueueUserWorkItem(_ =>
+                {
+                    bool ok = ExecuteBasketGeneration(itemsCopy, bakPath, outPath, AppendLog);
+                    if (ok)
+                    {
+                        lastGeneratedPath = outPath;
+                        List<string> parts = new List<string>();
+                        for (int pi = 0; pi < Math.Min(3, itemsCopy.Count); pi++) parts.Add(itemsCopy[pi].SummaryLine());
+                        string bSum = string.Format("{0} kalem: {1}{2}", itemsCopy.Count, string.Join(" ; ", parts.ToArray()), itemsCopy.Count > 3 ? " ..." : "");
+                        RecordPrintHistory("Sepet", bSum, outPath, null, itemsCopy);
+                    }
+                    this.Invoke(new Action(() =>
+                    {
+                        btnGenerate.Enabled = true;
+                        if (ok)
+                        {
+                            MessageBox.Show("Sepet 3MF başarıyla üretildi:\n" + outPath, "İşlem Tamamlandı", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                        else
+                        {
+                            ShowLogWindow();
+                            MessageBox.Show("Sepet üretimi sırasında hata oluştu. Detaylar işlem günlüğünde.", "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        }
+                    }));
+                });
+            }
+        }
+
+        private static string FindOrcaCliPath()
+        {
+            string[] candidates = new string[] {
+                @"C:\Program Files\Snapmaker_Orca\snapmaker-orca.exe",
+                @"C:\Program Files\Snapmaker Orca\snapmaker-orca.exe",
+                @"C:\Program Files\OrcaSlicer\orca-slicer.exe"
+            };
+            foreach (string c in candidates) if (File.Exists(c)) return c;
+            return null;
+        }
+
         // ==========================================
         // ÖNİZLEME PENCERESİ (İsimli, Sıralı, Marka): üretimi geçici dosyaya yapar, tabla ve parçaları 3D gösterir
         // ==========================================
-        private void ShowProjectPreview()
+        private void ShowProjectPreview(Func<string, Action<string>, bool> customJob = null, string customTitle = null, Action customGenerate = null)
         {
-            Func<string, Action<string>, bool> job = PrepareGenerationJob();
+            Func<string, Action<string>, bool> job = customJob ?? PrepareGenerationJob();
             if (job == null) return;
-            string modeName = currentMode == GeneratorMode.SiraliKlips ? "Sıralı Klips" : (currentMode == GeneratorMode.MarkaTipi ? "Marka Tipi" : "İsimli Klips");
+            string modeName = !string.IsNullOrEmpty(customTitle) ? customTitle : (currentMode == GeneratorMode.SiraliKlips ? "Sıralı Klips" : (currentMode == GeneratorMode.MarkaTipi ? "Marka Tipi" : "İsimli Klips"));
             string tmpDir = Path.Combine(Path.GetTempPath(), "pigeon_onizleme");
             try { Directory.CreateDirectory(tmpDir); } catch { }
             string tmp = Path.Combine(tmpDir, "onizleme_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".3mf");
@@ -9691,7 +11305,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 if (plateMode)
                 {
                     PreviewMesh pm;
-                    if (!plateCache.TryGetValue(curPlate, out pm)) { pm = BuildPlatePreview(pp, curPlate, PlateView.BedMm); plateCache[curPlate] = pm; }
+                    if (!plateCache.TryGetValue(curPlate, out pm)) { pm = BuildPlatePreview(pp, curPlate, PreviewBedMm); plateCache[curPlate] = pm; }
                     viewer.DefaultYaw = 0f; viewer.DefaultPitch = 0.62f;
                     viewer.SetMesh(pm, resetView);
                     int n = 0; foreach (int p in pp.PlateOf) if (p == curPlate) n++;
@@ -9810,27 +11424,39 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             };
             f.ShowDialog(this);
             f.Dispose();
-            if (generateAfter) BtnGenerate_Click(this, EventArgs.Empty);
+            if (generateAfter) { if (customGenerate != null) customGenerate(); else BtnGenerate_Click(this, EventArgs.Empty); }
         }
 
         /// <summary>Ana penceredeki ayarları okur ve doğrular; verilen çıktı yoluna üretimi yapan işi döndürür (hata varsa null).</summary>
         private Func<string, Action<string>, bool> PrepareGenerationJob()
         {
-            string bakPath = txtBakPath.Text.Trim();
+            string bakPath = selectedBakPath;
+            if (currentMode == GeneratorMode.MarkaTipi && (string.IsNullOrEmpty(bakPath) || !File.Exists(bakPath) || Path.GetFileName(bakPath).IndexOf("BOS_KLIPS", StringComparison.OrdinalIgnoreCase) >= 0))
+                bakPath = GetDefaultBakPath("MARKA_TIPI.3mf.bak");
+            else if (currentMode != GeneratorMode.MarkaTipi && (string.IsNullOrEmpty(bakPath) || !File.Exists(bakPath) || Path.GetFileName(bakPath).IndexOf("MARKA_TIPI", StringComparison.OrdinalIgnoreCase) >= 0))
+                bakPath = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
             if (!File.Exists(bakPath))
             {
                 MessageBox.Show(string.Format("Şablon dosya bulunamadı:\n{0}", bakPath), "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return null;
             }
+            if (!CheckColorLimitOrWarn()) return null;
+
+            double modelHeightMm = GetSelectedModelHeightMm();
+            bool isDualPlate = modelHeightMm > 5.0;
             double emboss = (double)numEmboss.Value;
             double embed = (double)numEmbed.Value;
             if (numChamfer != null) PigeonRingGenerator.DefaultOverhangChamferDeg = (double)numChamfer.Value;
             string material = cmbMaterial.SelectedItem != null ? cmbMaterial.SelectedItem.ToString() : "PLA";
-            string color1Hex = ColorToHex(currentColor1);
-            string color2Hex = ColorToHex(currentColor2);
-            string color3Hex = ColorToHex(currentColor3);
+            string flatBgHex = ColorToHex(flatBgColor);
+            string flatTextHex = ColorToHex(flatTextColor);
+            string dualBotHex = ColorToHex(dualBotColor);
+            string dualTopHex = ColorToHex(dualTopColor);
+            string dualTextHex = isDualTextCross ? "CROSS" : ColorToHex(dualTextColor);
             string speed = (rbSpeedSlow != null && rbSpeedSlow.Checked) ? "slow" : "fast";
-            bool autoSpread = chkAutoSpread != null && chkAutoSpread.Checked;
+            bool autoSpreadSeq = chkAutoSpreadSeq != null && chkAutoSpreadSeq.Checked;
+            bool autoSpreadTop = chkAutoSpreadTop != null && chkAutoSpreadTop.Checked;
+            bool autoSpreadBot = chkAutoSpreadBot != null && chkAutoSpreadBot.Checked;
             bool isMarka = (currentMode == GeneratorMode.MarkaTipi);
 
             if (currentMode == GeneratorMode.SiraliKlips)
@@ -9840,21 +11466,24 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 if (eNum < sNum) eNum = sNum;
                 bool incGen = chkIncludeGender.Checked;
                 string fontSeq = cmbSeqFont != null && cmbSeqFont.SelectedItem != null ? cmbSeqFont.SelectedItem.ToString() : "Trebuchet MS";
-                double seqH = Math.Min(9.0, (double)numSeqHeight.Value);
+                double seqH = Math.Min(modelHeightMm, (double)numSeqHeight.Value);
                 double seqStr = (double)numSeqStretch.Value;
                 double seqG = (double)numSeqGap.Value;
                 double seqW = (double)numSeqWidth.Value;
-                double seqLH = GetSelectedSeqLayerHeight();
+                double seqLH = GetSelectedLayerHeight();
+                var customSeq = ParseSeqCustomLabels();
+                bool noBrimPrep = (chkNoBrim != null && chkNoBrim.Checked);
                 return (outPath, log) => ExecuteSequentialGeneration(bakPath, outPath, sNum, eNum, incGen, seqH, emboss, embed,
-                    fontSeq, seqG, seqW, log, material, color1Hex, color2Hex, color3Hex, seqStr, speed, seqLH, autoSpread);
+                    fontSeq, seqG, seqW, log, material, dualBotHex, dualTopHex, dualTextHex, seqStr, speed, seqLH, autoSpreadSeq, customSeq,
+                    modelHeightMm, flatBgHex, flatTextHex, dualTextHex, noBrimPrep);
             }
 
             bool useSoftG = (chkSoftG != null && chkSoftG.Checked);
             string topText = ProcessTextWithSoftG(txtTopText.Text.Trim(), useSoftG);
             string botText = ProcessTextWithSoftG(txtBotText.Text.Trim(), useSoftG);
-            if (string.IsNullOrEmpty(topText) || string.IsNullOrEmpty(botText))
+            if (string.IsNullOrEmpty(topText) || (isDualPlate && string.IsNullOrEmpty(botText)))
             {
-                MessageBox.Show("Lütfen üst ve alt yazı alanlarını boş bırakmayınız.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                MessageBox.Show(isDualPlate ? "Lütfen üst ve alt yazı alanlarını boş bırakmayınız." : "Lütfen yazı alanını boş bırakmayınız.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return null;
             }
             string fontTop = cmbFontTop.SelectedItem != null ? cmbFontTop.SelectedItem.ToString() : "Trebuchet MS";
@@ -9867,19 +11496,30 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             double scaleBot = (double)numWidthScaleBot.Value;
             double stretchTop = numStretchTop != null ? (double)numStretchTop.Value : 100.0;
             double stretchBot = numStretchBot != null ? (double)numStretchBot.Value : 100.0;
+            double mainLH = GetSelectedLayerHeight();
+            bool noBrimMainPrep = (chkNoBrim != null && chkNoBrim.Checked);
             return (outPath, log) => ExecuteGeneration(topText, botText, bakPath, outPath, emboss, embed, fontTop, fontBot,
-                textHTop, textHBot, gapTop, gapBot, scaleTop, scaleBot, log, material, color1Hex, color2Hex,
-                stretchTop, stretchBot, isMarka, speed, useSoftG, autoSpread);
+                textHTop, textHBot, gapTop, gapBot, scaleTop, scaleBot, log, material, dualBotHex, dualTopHex,
+                stretchTop, stretchBot, isMarka, speed, useSoftG, autoSpreadTop, autoSpreadBot,
+                modelHeightMm, flatBgHex, flatTextHex, dualTextHex, noBrimMainPrep, mainLH);
         }
 
         private void BtnGenerate_Click(object sender, EventArgs e)
         {
-            string bakPath = txtBakPath.Text.Trim();
+            string bakPath = selectedBakPath;
+            if (currentMode == GeneratorMode.MarkaTipi && (string.IsNullOrEmpty(bakPath) || !File.Exists(bakPath) || Path.GetFileName(bakPath).IndexOf("BOS_KLIPS", StringComparison.OrdinalIgnoreCase) >= 0))
+                bakPath = GetDefaultBakPath("MARKA_TIPI.3mf.bak");
+            else if (currentMode != GeneratorMode.MarkaTipi && (string.IsNullOrEmpty(bakPath) || !File.Exists(bakPath) || Path.GetFileName(bakPath).IndexOf("MARKA_TIPI", StringComparison.OrdinalIgnoreCase) >= 0))
+                bakPath = GetDefaultBakPath("BOS_KLIPS_9MM.3mf.bak");
             if (!File.Exists(bakPath))
             {
                 MessageBox.Show(string.Format("Şablon dosya bulunamadı:\n{0}", bakPath), "Hata", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return;
             }
+            if (!CheckColorLimitOrWarn()) return;
+
+            double modelHeightMm = GetSelectedModelHeightMm();
+            bool isDualPlate = modelHeightMm > 5.0;
 
             string exeDir = Path.GetDirectoryName(Application.ExecutablePath);
             if (string.IsNullOrEmpty(exeDir)) exeDir = AppDomain.CurrentDomain.BaseDirectory;
@@ -9894,12 +11534,15 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             double embed = (double)numEmbed.Value;
             if (numChamfer != null) PigeonRingGenerator.DefaultOverhangChamferDeg = (double)numChamfer.Value;
             string material = cmbMaterial.SelectedItem != null ? cmbMaterial.SelectedItem.ToString() : "PLA";
-            string color1Hex = ColorToHex(currentColor1);
-            string color2Hex = ColorToHex(currentColor2);
-            string color3Hex = ColorToHex(currentColor3);
+            string flatBgHex = ColorToHex(flatBgColor);
+            string flatTextHex = ColorToHex(flatTextColor);
+            string dualBotHex = ColorToHex(dualBotColor);
+            string dualTopHex = ColorToHex(dualTopColor);
+            string dualTextHex = isDualTextCross ? "CROSS" : ColorToHex(dualTextColor);
 
             string defaultFileName = "";
             bool isMarka = (currentMode == GeneratorMode.MarkaTipi);
+            string hTag = (Math.Abs(modelHeightMm - 4.50) < 0.05 ? "4.5" : modelHeightMm.ToString("0", CultureInfo.InvariantCulture)) + "MM";
 
             if (currentMode == GeneratorMode.SiraliKlips)
             {
@@ -9907,7 +11550,10 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 int eNum = (int)numSeqEnd.Value;
                 if (eNum < sNum) eNum = sNum;
                 bool incGen = chkIncludeGender.Checked;
-                defaultFileName = string.Format("SIRALI_KLIPS_{0:D2}-{1:D2}{2}.3mf", sNum, eNum, incGen ? "_DISI_ERKEK" : "");
+                var customSeqFn = ParseSeqCustomLabels();
+                defaultFileName = customSeqFn.Count > 0
+                    ? string.Format("SIRALI TEKİL {0} {1}.3mf", MakeSafeFileName(string.Join("_", customSeqFn)), hTag)
+                    : string.Format("{0:D2}-{1:D2} SIRALI KLİPS {2}{3}.3mf", sNum, eNum, hTag, incGen ? " DİŞİ ERKEK" : "");
             }
             else
             {
@@ -9918,17 +11564,17 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 topText = ProcessTextWithSoftG(topText, useSoftG);
                 botText = ProcessTextWithSoftG(botText, useSoftG);
 
-                if (string.IsNullOrEmpty(topText) || string.IsNullOrEmpty(botText))
+                if (string.IsNullOrEmpty(topText) || (isDualPlate && string.IsNullOrEmpty(botText)))
                 {
-                    MessageBox.Show("Lütfen üst ve alt yazı alanlarını boş bırakmayınız.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show(isDualPlate ? "Lütfen üst ve alt yazı alanlarını boş bırakmayınız." : "Lütfen yazı alanını boş bırakmayınız.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
 
                 string safeName = MakeSafeFileName(topText);
                 if (isMarka)
-                    defaultFileName = safeName + " Marka Tipi.3mf";
+                    defaultFileName = string.Format("{0} Marka Tipi {1}.3mf", safeName, hTag);
                 else
-                    defaultFileName = safeName + " Klips.3mf";
+                    defaultFileName = string.Format("{0} Klips {1}.3mf", safeName, hTag);
             }
 
             // Dosya ismi ve kayıt yeri seçimi ekranı (SaveFileDialog)
@@ -9954,9 +11600,6 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
             string chosenSafeName = Path.GetFileNameWithoutExtension(outPath);
             string chosenSpeedProfile = (rbSpeedSlow != null && rbSpeedSlow.Checked) ? "slow" : "fast";
-            bool autoSpread = chkAutoSpread != null && chkAutoSpread.Checked;
-            Func<string, Action<string>, bool> job = PrepareGenerationJob();
-            if (job == null) return;
 
             btnGenerate.Enabled = false;
             btnGenerate.Text = "Oluşturuluyor...";
@@ -9970,21 +11613,30 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 if (eNum < sNum) eNum = sNum;
                 bool incGen = chkIncludeGender.Checked;
                 string fontSeq = cmbSeqFont != null && cmbSeqFont.SelectedItem != null ? cmbSeqFont.SelectedItem.ToString() : "Trebuchet MS";
-                double seqH = (double)numSeqHeight.Value;
-                if (seqH > 9.00) seqH = 9.00;
+                double seqH = Math.Min(modelHeightMm, (double)numSeqHeight.Value);
                 double seqStr = (double)numSeqStretch.Value;
                 double seqG = (double)numSeqGap.Value;
                 double seqW = (double)numSeqWidth.Value;
-                double seqLH = GetSelectedSeqLayerHeight();
+                double seqLH = GetSelectedLayerHeight();
 
+                bool autoSpread = (chkAutoSpreadSeq != null && chkAutoSpreadSeq.Checked);
+                var customSeqGen = ParseSeqCustomLabels();
+                RingConfig seqHistCfg = GetCurrentConfig();
+                bool noBrimSeq = (chkNoBrim != null && chkNoBrim.Checked);
                 System.Threading.ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    bool success = job(outPath, AppendLog);
+                    bool success = ExecuteSequentialGeneration(bakPath, outPath, sNum, eNum, incGen, seqH, emboss, embed,
+                        fontSeq, seqG, seqW, AppendLog, material, dualBotHex, dualTopHex, dualTextHex, seqStr, chosenSpeedProfile, seqLH, autoSpread, customSeqGen,
+                        modelHeightMm, flatBgHex, flatTextHex, dualTextHex, noBrimSeq);
 
                     if (success)
                     {
                         lastGeneratedPath = outPath;
                         SaveLastSettings();
+                        string seqSum = (customSeqGen != null && customSeqGen.Count > 0)
+                            ? string.Join(", ", customSeqGen.ToArray())
+                            : string.Format("{0:D2}..{1:D2}{2}", sNum, eNum, incGen ? " (+D/E)" : "");
+                        RecordPrintHistory("Sıralı", seqSum, outPath, seqHistCfg, null);
                     }
 
                     this.Invoke(new Action(() =>
@@ -9994,8 +11646,8 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
                         if (success)
                         {
-                            MessageBox.Show(string.Format("'{0}' multi-plate projesi başarıyla üretildi!\n\nTabla 1: Düz Siyah Gövde / Beyaz Yazı\nTabla 2: Çift Renk Gövde / Siyah Yazı\nAyar Raporu: {1}_bilgi.txt\nKonum: {2}", 
-                                Path.GetFileName(outPath), chosenSafeName, outPath),
+                            MessageBox.Show(string.Format("'{0}' projesi başarıyla üretildi!\n\nYükseklik: {1:0.##} mm ({2})\nAyar Raporu: {3}_bilgi.txt\nKonum: {4}", 
+                                Path.GetFileName(outPath), modelHeightMm, isDualPlate ? "2 Tabla: Düz + Çift Şerit" : "Tek Tabla: Düz Renk", chosenSafeName, outPath),
                                 "İşlem Tamamlandı", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         }
                         else
@@ -10027,14 +11679,24 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 double stretchTop = numStretchTop != null ? (double)numStretchTop.Value : 100.0;
                 double stretchBot = numStretchBot != null ? (double)numStretchBot.Value : 100.0;
 
+                bool autoSpreadTop = (chkAutoSpreadTop != null && chkAutoSpreadTop.Checked);
+                bool autoSpreadBot = (chkAutoSpreadBot != null && chkAutoSpreadBot.Checked);
+                RingConfig mainHistCfg = GetCurrentConfig();
+                bool noBrimMain = (chkNoBrim != null && chkNoBrim.Checked);
+                double mainLayerH = GetSelectedLayerHeight();
                 System.Threading.ThreadPool.QueueUserWorkItem(_ =>
                 {
-                    bool success = job(outPath, AppendLog);
+                    bool success = ExecuteGeneration(topText, botText, bakPath, outPath, emboss, embed, fontTop, fontBot, 
+                        textHTop, textHBot, gapTop, gapBot, scaleTop, scaleBot, AppendLog, material, dualBotHex, dualTopHex,
+                        stretchTop, stretchBot, isMarka, chosenSpeedProfile, useSoftG, autoSpreadTop, autoSpreadBot,
+                        modelHeightMm, flatBgHex, flatTextHex, dualTextHex, noBrimMain, mainLayerH);
 
                     if (success)
                     {
                         lastGeneratedPath = outPath;
                         SaveLastSettings();
+                        string sum = string.IsNullOrEmpty(botText) ? topText : (topText + " | " + botText);
+                        RecordPrintHistory(isMarka ? "Marka" : "İsimli", sum, outPath, mainHistCfg, null);
                     }
 
                     this.Invoke(new Action(() =>
@@ -10059,18 +11721,1069 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             }
         }
 
+        private class PrintHistoryEntry
+        {
+            public string Date = "";
+            public string ModeTag = "";
+            public string Summary = "";
+            public string Material = "PLA";
+            public string Color1Hex = "#18181B";
+            public string Color2Hex = "#FFFFFF";
+            public string OutputPath = "";
+            public string ConfigJson = "";
+            public string BasketData = "";
+        }
+
+        private static readonly object historyLock = new object();
+
+        private static string GetHistoryFilePath()
+        {
+            return Path.Combine(GetUserSettingsDir(), "print_history.txt");
+        }
+
+        private static string ToB64(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return Convert.ToBase64String(Encoding.UTF8.GetBytes(s));
+        }
+
+        private static string FromB64(string b64)
+        {
+            if (string.IsNullOrEmpty(b64)) return "";
+            try { return Encoding.UTF8.GetString(Convert.FromBase64String(b64)); } catch { return ""; }
+        }
+
+        public static string SerializeBasketItems(List<BasketItem> items)
+        {
+            if (items == null || items.Count == 0) return "";
+            List<string> rows = new List<string>();
+            foreach (var it in items)
+            {
+                string cLabels = (it.SeqCustomLabels != null && it.SeqCustomLabels.Count > 0) ? string.Join(",", it.SeqCustomLabels.ToArray()) : "";
+                string[] cols = new string[] {
+                    ((int)it.Mode).ToString(),
+                    it.IsTwoColorBody ? "1" : "0",
+                    ToB64(it.TopText), ToB64(it.BotText),
+                    ToB64(it.FontTop), ToB64(it.FontBot),
+                    it.TextHeightTop.ToString("F2", CultureInfo.InvariantCulture),
+                    it.TextHeightBot.ToString("F2", CultureInfo.InvariantCulture),
+                    it.CharGapTop.ToString("F2", CultureInfo.InvariantCulture),
+                    it.CharGapBot.ToString("F2", CultureInfo.InvariantCulture),
+                    it.BoldnessTop.ToString("F2", CultureInfo.InvariantCulture),
+                    it.BoldnessBot.ToString("F2", CultureInfo.InvariantCulture),
+                    it.StretchTop.ToString("F1", CultureInfo.InvariantCulture),
+                    it.StretchBot.ToString("F1", CultureInfo.InvariantCulture),
+                    it.UseTurkishFix ? "1" : "0",
+                    it.AutoSpread ? "1" : "0",
+                    it.SeqStart.ToString(), it.SeqEnd.ToString(),
+                    it.SeqIncludeGender ? "1" : "0",
+                    ToB64(cLabels),
+                    ToB64(it.SeqFont),
+                    it.SeqHeight.ToString("F2", CultureInfo.InvariantCulture),
+                    it.SeqGap.ToString("F2", CultureInfo.InvariantCulture),
+                    it.SeqBoldness.ToString("F2", CultureInfo.InvariantCulture),
+                    it.SeqStretch.ToString("F1", CultureInfo.InvariantCulture),
+                    it.EmbossMm.ToString("F2", CultureInfo.InvariantCulture),
+                    it.EmbedMm.ToString("F2", CultureInfo.InvariantCulture),
+                    it.ChamferDeg.ToString("F1", CultureInfo.InvariantCulture),
+                    ToB64(it.Material), ToB64(it.SpeedProfile),
+                    it.Color1Hex, it.Color2Hex, it.Color3Hex,
+                    ToB64(it.ColorLabel),
+                    it.Quantity.ToString(),
+                    it.LayerHeight.ToString("F2", CultureInfo.InvariantCulture),
+                    it.NoBrim ? "1" : "0",
+                    NormalizeModelHeightMm(it.ModelHeightMm).ToString("F2", CultureInfo.InvariantCulture)
+                };
+                rows.Add(string.Join("|", cols));
+            }
+            return string.Join(";;", rows.ToArray());
+        }
+
+        public static List<BasketItem> DeserializeBasketItems(string data)
+        {
+            List<BasketItem> list = new List<BasketItem>();
+            if (string.IsNullOrEmpty(data)) return list;
+            foreach (string row in data.Split(new string[] { ";;" }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string[] c = row.Split('|');
+                if (c.Length < 35) continue;
+                try
+                {
+                    BasketItem it = new BasketItem();
+                    int mInt; if (int.TryParse(c[0], out mInt)) it.Mode = (GeneratorMode)mInt;
+                    it.IsTwoColorBody = (c[1] == "1");
+                    it.TopText = FromB64(c[2]);
+                    it.BotText = FromB64(c[3]);
+                    it.FontTop = FromB64(c[4]);
+                    it.FontBot = FromB64(c[5]);
+                    double d;
+                    if (double.TryParse(c[6], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.TextHeightTop = d;
+                    if (double.TryParse(c[7], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.TextHeightBot = d;
+                    if (double.TryParse(c[8], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.CharGapTop = d;
+                    if (double.TryParse(c[9], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.CharGapBot = d;
+                    if (double.TryParse(c[10], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.BoldnessTop = d;
+                    if (double.TryParse(c[11], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.BoldnessBot = d;
+                    if (double.TryParse(c[12], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.StretchTop = d;
+                    if (double.TryParse(c[13], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.StretchBot = d;
+                    it.UseTurkishFix = (c[14] == "1");
+                    it.AutoSpread = (c[15] == "1");
+                    int iv;
+                    if (int.TryParse(c[16], out iv)) it.SeqStart = iv;
+                    if (int.TryParse(c[17], out iv)) it.SeqEnd = iv;
+                    it.SeqIncludeGender = (c[18] == "1");
+                    string cl = FromB64(c[19]);
+                    if (!string.IsNullOrEmpty(cl)) it.SeqCustomLabels = new List<string>(cl.Split(','));
+                    it.SeqFont = FromB64(c[20]);
+                    if (double.TryParse(c[21], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.SeqHeight = d;
+                    if (double.TryParse(c[22], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.SeqGap = d;
+                    if (double.TryParse(c[23], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.SeqBoldness = d;
+                    if (double.TryParse(c[24], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.SeqStretch = d;
+                    if (double.TryParse(c[25], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.EmbossMm = d;
+                    if (double.TryParse(c[26], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.EmbedMm = d;
+                    if (double.TryParse(c[27], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.ChamferDeg = d;
+                    it.Material = FromB64(c[28]);
+                    it.SpeedProfile = FromB64(c[29]);
+                    it.Color1Hex = c[30];
+                    it.Color2Hex = c[31];
+                    it.Color3Hex = c[32];
+                    it.ColorLabel = FromB64(c[33]);
+                    if (int.TryParse(c[34], out iv)) it.Quantity = Math.Max(1, iv);
+                    if (c.Length > 35 && double.TryParse(c[35], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.LayerHeight = d;
+                    else if (string.Equals(it.Material, "PETG HIZLI", StringComparison.OrdinalIgnoreCase)) it.LayerHeight = 0.16;
+                    if (c.Length > 36) it.NoBrim = (c[36] == "1");
+                    if (c.Length > 37 && double.TryParse(c[37], NumberStyles.Any, CultureInfo.InvariantCulture, out d)) it.ModelHeightMm = NormalizeModelHeightMm(d);
+                    list.Add(it);
+                }
+                catch { }
+            }
+            return list;
+        }
+
+        private static List<PrintHistoryEntry> LoadPrintHistory()
+        {
+            List<PrintHistoryEntry> list = new List<PrintHistoryEntry>();
+            lock (historyLock)
+            {
+                try
+                {
+                    string path = GetHistoryFilePath();
+                    if (!File.Exists(path)) return list;
+                    foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+                    {
+                        if (string.IsNullOrEmpty(line)) continue;
+                        string[] p = line.Split('\t');
+                        if (p.Length < 9) continue;
+                        PrintHistoryEntry e = new PrintHistoryEntry();
+                        e.Date = p[0];
+                        e.ModeTag = p[1];
+                        e.Summary = FromB64(p[2]);
+                        e.Material = p[3];
+                        e.Color1Hex = p[4];
+                        e.Color2Hex = p[5];
+                        e.OutputPath = FromB64(p[6]);
+                        e.ConfigJson = FromB64(p[7]);
+                        e.BasketData = FromB64(p[8]);
+                        list.Add(e);
+                    }
+                }
+                catch { }
+            }
+            return list;
+        }
+
+        private static void SavePrintHistory(List<PrintHistoryEntry> list)
+        {
+            lock (historyLock)
+            {
+                try
+                {
+                    string dir = GetUserSettingsDir();
+                    if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                    List<string> lines = new List<string>();
+                    int maxKeep = Math.Min(300, list.Count);
+                    for (int i = 0; i < maxKeep; i++)
+                    {
+                        var e = list[i];
+                        lines.Add(string.Join("\t", new string[] {
+                            e.Date, e.ModeTag, ToB64(e.Summary), e.Material,
+                            e.Color1Hex, e.Color2Hex, ToB64(e.OutputPath), ToB64(e.ConfigJson), ToB64(e.BasketData)
+                        }));
+                    }
+                    File.WriteAllLines(GetHistoryFilePath(), lines.ToArray(), Encoding.UTF8);
+                }
+                catch { }
+            }
+        }
+
+        private static void RecordPrintHistory(string modeTag, string summary, string outPath, RingConfig cfg, List<BasketItem> basket)
+        {
+            try
+            {
+                PrintHistoryEntry entry = new PrintHistoryEntry();
+                entry.Date = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+                entry.ModeTag = modeTag;
+                entry.Summary = summary ?? "";
+                entry.OutputPath = outPath ?? "";
+                if (cfg != null)
+                {
+                    entry.Material = cfg.Material ?? "PLA";
+                    entry.Color1Hex = !string.IsNullOrEmpty(cfg.FlatBgColorHex) ? cfg.FlatBgColorHex : cfg.Color1Hex;
+                    entry.Color2Hex = !string.IsNullOrEmpty(cfg.FlatTextColorHex) ? cfg.FlatTextColorHex : cfg.Color2Hex;
+                    entry.ConfigJson = cfg.ToJson();
+                }
+                else if (basket != null && basket.Count > 0)
+                {
+                    entry.Material = basket[0].Material ?? "PLA";
+                    entry.Color1Hex = basket[0].Color1Hex;
+                    entry.Color2Hex = basket[0].Color2Hex;
+                    entry.BasketData = SerializeBasketItems(basket);
+                }
+                var list = LoadPrintHistory();
+                list.Insert(0, entry);
+                SavePrintHistory(list);
+            }
+            catch { }
+        }
+
+        private static BasketItem BasketItemFromConfig(RingConfig cfg)
+        {
+            BasketItem it = new BasketItem();
+            it.Mode = cfg.Mode;
+            it.ModelHeightMm = NormalizeModelHeightMm(cfg.ModelHeightMm);
+            it.IsTwoColorBody = (it.ModelHeightMm >= 7.5);
+            it.TopText = cfg.TopText ?? "";
+            it.BotText = cfg.BotText ?? "";
+            it.FontTop = cfg.FontTop ?? "Trebuchet MS";
+            it.FontBot = cfg.FontBot ?? "Trebuchet MS";
+            it.TextHeightTop = cfg.TextHeightTopMm;
+            it.TextHeightBot = cfg.TextHeightBotMm;
+            it.CharGapTop = cfg.CharGapTopMm;
+            it.CharGapBot = cfg.CharGapBotMm;
+            it.BoldnessTop = cfg.WidthScaleTop;
+            it.BoldnessBot = cfg.WidthScaleBot;
+            it.StretchTop = cfg.StretchTop;
+            it.StretchBot = cfg.StretchBot;
+            it.UseTurkishFix = cfg.UseSoftG;
+            it.SeqStart = cfg.StartNum;
+            it.SeqEnd = cfg.EndNum;
+            it.SeqIncludeGender = cfg.IncludeGender;
+            it.SeqFont = cfg.SeqFont ?? "Trebuchet MS";
+            it.SeqHeight = cfg.SeqTextHeightMm;
+            it.SeqGap = cfg.SeqCharGapMm;
+            it.SeqBoldness = cfg.SeqWidthScale;
+            it.SeqStretch = cfg.SeqStretch;
+            it.EmbossMm = cfg.EmbossMm;
+            it.EmbedMm = cfg.EmbedMm;
+            it.ChamferDeg = cfg.OverhangChamferDeg;
+            it.Material = cfg.Material ?? "PLA";
+            it.SpeedProfile = cfg.SpeedProfile ?? "fast";
+            it.NoBrim = cfg.NoBrim;
+            it.LayerHeight = cfg.SeqLayerHeight;
+            it.Color1Hex = it.IsTwoColorBody ? cfg.DualBotColorHex : cfg.FlatBgColorHex;
+            it.Color2Hex = it.IsTwoColorBody ? cfg.DualTopColorHex : cfg.FlatTextColorHex;
+            it.Color3Hex = cfg.DualTextColorHex;
+            it.ColorLabel = (it.Color1Hex + " / " + it.Color2Hex);
+            it.Quantity = 1;
+            return it;
+        }
+
+        private int ScanFolderIntoHistory(string folder, List<PrintHistoryEntry> history)
+        {
+            if (string.IsNullOrEmpty(folder) || !Directory.Exists(folder)) return 0;
+            int added = 0;
+            HashSet<string> existingPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var h in history) if (!string.IsNullOrEmpty(h.OutputPath)) existingPaths.Add(h.OutputPath);
+
+            string[] files = Directory.GetFiles(folder, "*.3mf", SearchOption.TopDirectoryOnly);
+            Array.Sort(files, (a, b) => File.GetLastWriteTime(b).CompareTo(File.GetLastWriteTime(a)));
+            foreach (string f in files)
+            {
+                if (existingPaths.Contains(f)) continue;
+                RingConfig cfg = RingConfig.LoadFrom3mf(f);
+                if (cfg == null) continue;
+                PrintHistoryEntry entry = new PrintHistoryEntry();
+                entry.Date = File.GetLastWriteTime(f).ToString("yyyy-MM-dd HH:mm");
+                entry.ModeTag = (cfg.Mode == GeneratorMode.SiraliKlips) ? "Sıralı" : ((cfg.Mode == GeneratorMode.MarkaTipi) ? "Marka" : "İsimli");
+                entry.Summary = (cfg.Mode == GeneratorMode.SiraliKlips)
+                    ? string.Format("{0:D2}..{1:D2}{2}", cfg.StartNum, cfg.EndNum, cfg.IncludeGender ? " (+D/E)" : "")
+                    : (string.IsNullOrEmpty(cfg.BotText) ? cfg.TopText : (cfg.TopText + " | " + cfg.BotText));
+                entry.Material = cfg.Material ?? "PLA";
+                entry.Color1Hex = !string.IsNullOrEmpty(cfg.FlatBgColorHex) ? cfg.FlatBgColorHex : cfg.Color1Hex;
+                entry.Color2Hex = !string.IsNullOrEmpty(cfg.FlatTextColorHex) ? cfg.FlatTextColorHex : cfg.Color2Hex;
+                entry.OutputPath = f;
+                entry.ConfigJson = cfg.ToJson();
+                history.Add(entry);
+                existingPaths.Add(f);
+                added++;
+            }
+            if (added > 0) SavePrintHistory(history);
+            return added;
+        }
+
+        private void ShowPrintHistoryDialog()
+        {
+            List<PrintHistoryEntry> allHistory = LoadPrintHistory();
+            if (!File.Exists(GetHistoryFilePath()))
+            {
+                ScanFolderIntoHistory(Path.GetDirectoryName(Application.ExecutablePath), allHistory);
+            }
+
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Eskiden Basılan Klipsler (Baskı Geçmişi)";
+                dlg.ClientSize = new Size(860, 540);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false; dlg.MinimizeBox = false;
+                dlg.BackColor = UiBg;
+
+                Label lblSearch = new Label { Text = "Ara:", Location = new Point(16, 18), Size = new Size(34, 20), Font = UiF(9f, true), ForeColor = UiText };
+                TextBox txtSearch = new TextBox { Location = new Point(54, 15), Size = new Size(560, 26), Font = UiF(9.5f) };
+                Button btnScan = new Button { Text = "Klasörden Tara (.3mf)", Location = new Point(624, 13), Size = new Size(220, 30), Font = UiF(8.75f, true) };
+
+                ListBox lst = new ListBox
+                {
+                    Location = new Point(16, 52),
+                    Size = new Size(828, 424),
+                    DrawMode = DrawMode.OwnerDrawFixed,
+                    ItemHeight = 46,
+                    IntegralHeight = false,
+                    BackColor = UiCard,
+                    BorderStyle = BorderStyle.FixedSingle
+                };
+
+                List<PrintHistoryEntry> filtered = new List<PrintHistoryEntry>();
+                Action refreshList = () =>
+                {
+                    string q = txtSearch.Text.Trim().ToLowerInvariant();
+                    filtered.Clear();
+                    lst.Items.Clear();
+                    foreach (var e in allHistory)
+                    {
+                        string hay = ((e.Summary ?? "") + " " + (e.ModeTag ?? "") + " " + (e.Material ?? "") + " " + Path.GetFileName(e.OutputPath ?? "") + " " + (e.Date ?? "")).ToLowerInvariant();
+                        if (q.Length == 0 || hay.Contains(q))
+                        {
+                            filtered.Add(e);
+                            lst.Items.Add(e.Summary ?? "");
+                        }
+                    }
+                    if (lst.Items.Count > 0) lst.SelectedIndex = 0;
+                };
+
+                lst.DrawItem += (s, e) =>
+                {
+                    if (e.Index < 0 || e.Index >= filtered.Count) return;
+                    var item = filtered[e.Index];
+                    bool sel = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+                    using (Brush bg = new SolidBrush(sel ? UiAccentSoft : UiCard)) e.Graphics.FillRectangle(bg, e.Bounds);
+
+                    Color c1 = Color.Black, c2 = Color.White;
+                    try { if (!string.IsNullOrEmpty(item.Color1Hex)) c1 = ColorTranslator.FromHtml(item.Color1Hex); } catch { }
+                    try { if (!string.IsNullOrEmpty(item.Color2Hex)) c2 = ColorTranslator.FromHtml(item.Color2Hex); } catch { }
+                    DrawColorSwatch(e.Graphics, e.Bounds.X + 10, e.Bounds.Y + 11, 24, item.ModeTag != "İsimli" && item.ModeTag != "Marka", c1, c2);
+
+                    string topLine = string.Format("[{0}]  {1}", item.ModeTag, item.Summary);
+                    string rightTop = string.Format("{0}  |  {1}", item.Material, item.Date);
+                    bool exists = !string.IsNullOrEmpty(item.OutputPath) && File.Exists(item.OutputPath);
+                    string botLine = string.IsNullOrEmpty(item.OutputPath) ? "(Dosya yolu yok)" : (Path.GetFileName(item.OutputPath) + (exists ? "  (Dosya Mevcut)" : "  (Dosya Taşınmış/Silinmiş)"));
+
+                    using (Font fBold = UiF(9.25f, true))
+                    using (Font fSmall = UiF(8f))
+                    {
+                        TextRenderer.DrawText(e.Graphics, topLine, fBold, new Rectangle(e.Bounds.X + 44, e.Bounds.Y + 4, e.Bounds.Width - 260, 20),
+                            sel ? UiAccent : UiText, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                        TextRenderer.DrawText(e.Graphics, rightTop, fSmall, new Rectangle(e.Bounds.Right - 216, e.Bounds.Y + 6, 206, 18),
+                            UiMuted, TextFormatFlags.Right | TextFormatFlags.NoPrefix);
+                        TextRenderer.DrawText(e.Graphics, botLine, fSmall, new Rectangle(e.Bounds.X + 44, e.Bounds.Y + 25, e.Bounds.Width - 60, 18),
+                            exists ? Color.FromArgb(22, 163, 74) : UiMuted, TextFormatFlags.NoPrefix | TextFormatFlags.EndEllipsis);
+                    }
+                    using (Pen sep = new Pen(UiBorder)) e.Graphics.DrawLine(sep, e.Bounds.X, e.Bounds.Bottom - 1, e.Bounds.Right, e.Bounds.Bottom - 1);
+                };
+
+                txtSearch.TextChanged += (s, e) => refreshList();
+                btnScan.Click += (s, e) =>
+                {
+                    using (FolderBrowserDialog fbd = new FolderBrowserDialog())
+                    {
+                        fbd.Description = "Eski .3mf klips dosyalarının bulunduğu klasörü seçin:";
+                        fbd.SelectedPath = Path.GetDirectoryName(Application.ExecutablePath);
+                        if (fbd.ShowDialog(dlg) == DialogResult.OK)
+                        {
+                            int n = ScanFolderIntoHistory(fbd.SelectedPath, allHistory);
+                            refreshList();
+                            MessageBox.Show(string.Format("{0} yeni .3mf kaydı geçmişe eklendi.", n), "Tarama Tamamlandı", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        }
+                    }
+                };
+
+                Button btnLoadForm = new Button { Text = "Forma Yükle", Location = new Point(16, 488), Size = new Size(140, 36), Font = UiF(9f, true) };
+                Button btnAddBasket = new Button { Text = "Sepete Ekle", Location = new Point(164, 488), Size = new Size(130, 36), Font = UiF(9f, true) };
+                Button btnOrca = new Button { Text = "Orca'da Aç", Location = new Point(302, 488), Size = new Size(120, 36), Font = UiF(9f) };
+                Button btnFolder = new Button { Text = "Klasör", Location = new Point(430, 488), Size = new Size(90, 36), Font = UiF(9f) };
+                Button btnDelete = new Button { Text = "Sil", Location = new Point(528, 488), Size = new Size(76, 36), Font = UiF(9f) };
+                Button btnClose = new Button { Text = "Kapat", Location = new Point(754, 488), Size = new Size(90, 36), DialogResult = DialogResult.Cancel };
+
+                Action doLoadToForm = () =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var item = filtered[lst.SelectedIndex];
+                    RingConfig cfg = !string.IsNullOrEmpty(item.ConfigJson) ? RingConfig.FromJson(item.ConfigJson) : null;
+                    if (cfg == null && !string.IsNullOrEmpty(item.OutputPath) && File.Exists(item.OutputPath))
+                        cfg = RingConfig.LoadFrom3mf(item.OutputPath);
+                    if (cfg != null)
+                    {
+                        ApplyConfigToUI(cfg);
+                        SaveLastSettings();
+                        dlg.Close();
+                    }
+                    else
+                    {
+                        MessageBox.Show("Bu kayıt bir Sepet veya ayar verisi bulunamayan eski bir dosya; 'Sepete Ekle' veya 'Orca'da Aç' kullanabilirsiniz.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                };
+
+                btnLoadForm.Click += (s, e) => doLoadToForm();
+                lst.DoubleClick += (s, e) => doLoadToForm();
+
+                btnAddBasket.Click += (s, e) =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var item = filtered[lst.SelectedIndex];
+                    if (!string.IsNullOrEmpty(item.BasketData))
+                    {
+                        var bItems = DeserializeBasketItems(item.BasketData);
+                        if (bItems.Count > 0)
+                        {
+                            basketItems.AddRange(bItems);
+                            RefreshBasketUi();
+                            SetBasketDrawer(true);
+                            dlg.Close();
+                            return;
+                        }
+                    }
+                    RingConfig cfg = !string.IsNullOrEmpty(item.ConfigJson) ? RingConfig.FromJson(item.ConfigJson) : null;
+                    if (cfg == null && !string.IsNullOrEmpty(item.OutputPath) && File.Exists(item.OutputPath))
+                        cfg = RingConfig.LoadFrom3mf(item.OutputPath);
+                    if (cfg != null)
+                    {
+                        basketItems.Add(BasketItemFromConfig(cfg));
+                        RefreshBasketUi();
+                        SetBasketDrawer(true);
+                        dlg.Close();
+                    }
+                };
+
+                btnOrca.Click += (s, e) =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var item = filtered[lst.SelectedIndex];
+                    if (string.IsNullOrEmpty(item.OutputPath) || !File.Exists(item.OutputPath))
+                    {
+                        MessageBox.Show("Bu .3mf dosyası diskte bulunamadı; 'Forma Yükle' ile yeniden üretebilirsiniz.", "Dosya Bulunamadı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                    string orca = FindOrcaCliPath();
+                    if (!string.IsNullOrEmpty(orca)) System.Diagnostics.Process.Start(orca, "\"" + item.OutputPath + "\"");
+                    else System.Diagnostics.Process.Start(item.OutputPath);
+                };
+
+                btnFolder.Click += (s, e) =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var item = filtered[lst.SelectedIndex];
+                    if (!string.IsNullOrEmpty(item.OutputPath) && File.Exists(item.OutputPath))
+                        System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + item.OutputPath + "\"");
+                };
+
+                btnDelete.Click += (s, e) =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var item = filtered[lst.SelectedIndex];
+                    allHistory.Remove(item);
+                    SavePrintHistory(allHistory);
+                    refreshList();
+                };
+
+                refreshList();
+                dlg.Controls.AddRange(new Control[] { lblSearch, txtSearch, btnScan, lst, btnLoadForm, btnAddBasket, btnOrca, btnFolder, btnDelete, btnClose });
+                dlg.CancelButton = btnClose;
+                dlg.ShowDialog(this);
+            }
+        }
+
+        private class ContactEntry
+        {
+            public string UpdatedAt = "";
+            public string TopText = "";
+            public string BotText = "";
+            public string ModeTag = "İsimli";
+            public string Material = "PLA";
+            public string LayerHeight = "0.12";
+            public string Color1Hex = "#18181B";
+            public string Color2Hex = "#FFFFFF";
+            public string ConfigJson = "";
+        }
+
+        private static string GetContactsFilePath()
+        {
+            string dir = GetUserSettingsDir();
+            if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "rehber.txt");
+        }
+
+        private static List<ContactEntry> LoadContacts()
+        {
+            List<ContactEntry> list = new List<ContactEntry>();
+            try
+            {
+                string path = GetContactsFilePath();
+                if (!File.Exists(path)) return list;
+                foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    if (string.IsNullOrEmpty(line)) continue;
+                    string[] p = line.Split('\t');
+                    if (p.Length < 9) continue;
+                    list.Add(new ContactEntry
+                    {
+                        UpdatedAt = p[0],
+                        TopText = FromB64(p[1]),
+                        BotText = FromB64(p[2]),
+                        ModeTag = p[3],
+                        Material = p[4],
+                        LayerHeight = p[5],
+                        Color1Hex = p[6],
+                        Color2Hex = p[7],
+                        ConfigJson = FromB64(p[8])
+                    });
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        private static void SaveContacts(List<ContactEntry> list)
+        {
+            try
+            {
+                List<string> lines = new List<string>();
+                foreach (var c in list)
+                {
+                    lines.Add(string.Join("\t", new string[] {
+                        c.UpdatedAt ?? "",
+                        ToB64(c.TopText ?? ""),
+                        ToB64(c.BotText ?? ""),
+                        c.ModeTag ?? "İsimli",
+                        c.Material ?? "PLA",
+                        c.LayerHeight ?? "0.12",
+                        c.Color1Hex ?? "#18181B",
+                        c.Color2Hex ?? "#FFFFFF",
+                        ToB64(c.ConfigJson ?? "")
+                    }));
+                }
+                File.WriteAllLines(GetContactsFilePath(), lines.ToArray(), Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private ContactEntry CaptureCurrentContactEntry()
+        {
+            RingConfig curCfg = GetCurrentConfig();
+            string topT = curCfg.TopText ?? "";
+            string botT = curCfg.BotText ?? "";
+            string mTag = (curCfg.Mode == GeneratorMode.MarkaTipi) ? "Marka" : ((curCfg.Mode == GeneratorMode.SiraliKlips) ? "Sıralı" : "İsimli");
+            return new ContactEntry
+            {
+                UpdatedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm"),
+                TopText = topT,
+                BotText = botT,
+                ModeTag = mTag,
+                Material = curCfg.Material ?? "PLA",
+                LayerHeight = curCfg.SeqLayerHeight.ToString("0.00", CultureInfo.InvariantCulture),
+                Color1Hex = !string.IsNullOrEmpty(curCfg.FlatBgColorHex) ? curCfg.FlatBgColorHex : curCfg.Color1Hex,
+                Color2Hex = !string.IsNullOrEmpty(curCfg.FlatTextColorHex) ? curCfg.FlatTextColorHex : curCfg.Color2Hex,
+                ConfigJson = curCfg.ToJson()
+            };
+        }
+
+        private bool UpsertCurrentContact(List<ContactEntry> allContacts, out ContactEntry saved, bool showWarnIfEmpty)
+        {
+            saved = CaptureCurrentContactEntry();
+            if (string.IsNullOrEmpty(saved.TopText))
+            {
+                if (showWarnIfEmpty)
+                    MessageBox.Show(this, "Lütfen önce Ad Soyad / Üst Yazı alanını doldurun.", "Uyarı", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return false;
+            }
+            int existingIdx = -1;
+            for (int i = 0; i < allContacts.Count; i++)
+            {
+                if (string.Equals(allContacts[i].TopText, saved.TopText, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(allContacts[i].BotText, saved.BotText, StringComparison.OrdinalIgnoreCase))
+                {
+                    existingIdx = i;
+                    break;
+                }
+            }
+            if (existingIdx >= 0) allContacts.RemoveAt(existingIdx);
+            allContacts.Insert(0, saved);
+            SaveContacts(allContacts);
+            return true;
+        }
+
+        private void QuickAddCurrentToContacts()
+        {
+            List<ContactEntry> allContacts = LoadContacts();
+            ContactEntry saved;
+            if (!UpsertCurrentContact(allContacts, out saved, true)) return;
+            AppendLog(string.Format("Rehbere eklendi: {0} | {1} ({2}, {3} mm)", saved.TopText, saved.BotText, saved.Material, saved.LayerHeight));
+            MessageBox.Show(this, string.Format("'{0}' ({1}) mevcut son ayarlarıyla rehbere kaydedildi.", saved.TopText, saved.BotText),
+                "Rehbere Eklendi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+
+        private void ShowContactsDialog()
+        {
+            List<ContactEntry> allContacts = LoadContacts();
+
+            using (Form dlg = new Form())
+            {
+                dlg.Text = "Kişi Rehberi (Sürekli Baskı Müşterileri)";
+                dlg.ClientSize = new Size(860, 540);
+                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.MaximizeBox = false; dlg.MinimizeBox = false;
+                dlg.BackColor = UiBg;
+
+                Label lblSearch = new Label { Text = "Ara:", Location = new Point(16, 18), Size = new Size(34, 20), Font = UiF(9f, true), ForeColor = UiText };
+                TextBox txtSearch = new TextBox { Location = new Point(54, 15), Size = new Size(516, 26), Font = UiF(9.5f) };
+                Button btnAddCurrent = new Button { Text = "+ Mevcut Ayarlarla Rehbere Ekle", Location = new Point(580, 13), Size = new Size(264, 30), Font = UiF(8.75f, true) };
+
+                ListBox lst = new ListBox
+                {
+                    Location = new Point(16, 52),
+                    Size = new Size(828, 424),
+                    DrawMode = DrawMode.OwnerDrawFixed,
+                    ItemHeight = 46,
+                    IntegralHeight = false,
+                    BackColor = UiCard,
+                    BorderStyle = BorderStyle.FixedSingle
+                };
+
+                List<ContactEntry> filtered = new List<ContactEntry>();
+                Action refreshList = () =>
+                {
+                    string q = txtSearch.Text.Trim().ToLowerInvariant();
+                    filtered.Clear();
+                    lst.Items.Clear();
+                    foreach (var c in allContacts)
+                    {
+                        string hay = ((c.TopText ?? "") + " " + (c.BotText ?? "") + " " + (c.ModeTag ?? "") + " " + (c.Material ?? "")).ToLowerInvariant();
+                        if (q.Length == 0 || hay.Contains(q))
+                        {
+                            filtered.Add(c);
+                            lst.Items.Add(c.TopText ?? "");
+                        }
+                    }
+                    if (lst.Items.Count > 0) lst.SelectedIndex = 0;
+                };
+
+                lst.DrawItem += (s, e) =>
+                {
+                    if (e.Index < 0 || e.Index >= filtered.Count) return;
+                    var item = filtered[e.Index];
+                    bool sel = (e.State & DrawItemState.Selected) == DrawItemState.Selected;
+                    using (Brush bg = new SolidBrush(sel ? UiAccentSoft : UiCard)) e.Graphics.FillRectangle(bg, e.Bounds);
+
+                    Color c1 = Color.Black, c2 = Color.White;
+                    try { if (!string.IsNullOrEmpty(item.Color1Hex)) c1 = ColorTranslator.FromHtml(item.Color1Hex); } catch { }
+                    try { if (!string.IsNullOrEmpty(item.Color2Hex)) c2 = ColorTranslator.FromHtml(item.Color2Hex); } catch { }
+                    DrawColorSwatch(e.Graphics, e.Bounds.X + 10, e.Bounds.Y + 11, 24, false, c1, c2);
+
+                    string topLine = string.IsNullOrEmpty(item.BotText) ? item.TopText : (item.TopText + "   |   " + item.BotText);
+                    string subLine = string.Format("[{0}]  ·  {1}  ·  {2} mm  ·  Son kayıt: {3}",
+                        item.ModeTag, item.Material, item.LayerHeight, item.UpdatedAt);
+                    TextRenderer.DrawText(e.Graphics, topLine, UiF(9.5f, true), new Rectangle(e.Bounds.X + 44, e.Bounds.Y + 5, e.Bounds.Width - 54, 20), UiText, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    TextRenderer.DrawText(e.Graphics, subLine, UiF(8f), new Rectangle(e.Bounds.X + 44, e.Bounds.Y + 24, e.Bounds.Width - 54, 18), UiMuted, TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                };
+
+                txtSearch.TextChanged += (s, e) => refreshList();
+
+                btnAddCurrent.Click += (s, e) =>
+                {
+                    ContactEntry saved;
+                    if (!UpsertCurrentContact(allContacts, out saved, true)) return;
+                    refreshList();
+                };
+
+                Button btnLoadForm = new Button { Text = "Forma Yükle", Location = new Point(16, 488), Size = new Size(134, 36), Font = UiF(9f, true) };
+                Button btnAddBasket = new Button { Text = "+ Sepete Ekle", Location = new Point(158, 488), Size = new Size(124, 36), Font = UiF(9f, true) };
+                Button btnUpdateSel = new Button { Text = "Son Ayarlarla Güncelle", Location = new Point(290, 488), Size = new Size(162, 36) };
+                Button btnCopyLine = new Button { Text = "Çoklu Liste İçin Kopyala", Location = new Point(460, 488), Size = new Size(168, 36) };
+                Button btnDelete = new Button { Text = "Sil", Location = new Point(636, 488), Size = new Size(92, 36) };
+                Button btnClose = new Button { Text = "Kapat", Location = new Point(736, 488), Size = new Size(108, 36), DialogResult = DialogResult.Cancel };
+
+                Action loadSelected = () =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var item = filtered[lst.SelectedIndex];
+                    RingConfig cfg = !string.IsNullOrEmpty(item.ConfigJson) ? RingConfig.FromJson(item.ConfigJson) : null;
+                    if (cfg != null) ApplyConfigToUI(cfg, true);
+                    else
+                    {
+                        if (txtTopText != null) txtTopText.Text = item.TopText;
+                        if (txtBotText != null) txtBotText.Text = item.BotText;
+                    }
+                    dlg.Close();
+                };
+
+                btnLoadForm.Click += (s, e) => loadSelected();
+                lst.DoubleClick += (s, e) => loadSelected();
+
+                btnAddBasket.Click += (s, e) =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var item = filtered[lst.SelectedIndex];
+                    RingConfig cfg = !string.IsNullOrEmpty(item.ConfigJson) ? RingConfig.FromJson(item.ConfigJson) : GetCurrentConfig();
+                    if (cfg == null) cfg = GetCurrentConfig();
+                    var flatIt = BasketItemFromConfig(cfg);
+                    flatIt.IsTwoColorBody = false;
+                    flatIt.Color1Hex = ColorToHex(flatBgColor);
+                    flatIt.Color2Hex = ColorToHex(flatTextColor);
+                    flatIt.ColorLabel = GuessColorName(flatBgColor) + " / " + GuessColorName(flatTextColor);
+                    basketItems.Add(flatIt);
+                    if (cfg.ModelHeightMm >= 7.5)
+                    {
+                        var dualIt = BasketItemFromConfig(cfg);
+                        dualIt.IsTwoColorBody = true;
+                        dualIt.Color1Hex = ColorToHex(dualBotColor);
+                        dualIt.Color2Hex = ColorToHex(dualTopColor);
+                        dualIt.Color3Hex = isDualTextCross ? "CROSS" : ColorToHex(dualTextColor);
+                        dualIt.ColorLabel = GuessColorName(dualBotColor) + "-" + GuessColorName(dualTopColor) + " / " + (isDualTextCross ? "Çapraz" : GuessColorName(dualTextColor));
+                        basketItems.Add(dualIt);
+                    }
+                    RefreshBasketUi(basketItems.Count - 1);
+                    SetBasketDrawer(true);
+                    dlg.Close();
+                };
+
+                btnUpdateSel.Click += (s, e) =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var old = filtered[lst.SelectedIndex];
+                    var nc = CaptureCurrentContactEntry();
+                    if (string.IsNullOrEmpty(nc.TopText)) return;
+                    int idx = allContacts.IndexOf(old);
+                    if (idx >= 0) allContacts[idx] = nc;
+                    SaveContacts(allContacts);
+                    refreshList();
+                };
+
+                btnCopyLine.Click += (s, e) =>
+                {
+                    if (filtered.Count == 0) return;
+                    List<string> rows = new List<string>();
+                    foreach (var c in filtered)
+                    {
+                        if (string.IsNullOrEmpty(c.BotText)) rows.Add(c.TopText);
+                        else rows.Add(c.TopText + " | " + c.BotText);
+                    }
+                    Clipboard.SetText(string.Join("\r\n", rows.ToArray()));
+                    MessageBox.Show(dlg, string.Format("{0} kişi panoya kopyalandı.\n4-Renk Kombinasyon penceresindeki sağ listeye yapıştırabilirsiniz.", rows.Count),
+                        "Kopyalandı", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                };
+
+                btnDelete.Click += (s, e) =>
+                {
+                    if (lst.SelectedIndex < 0 || lst.SelectedIndex >= filtered.Count) return;
+                    var item = filtered[lst.SelectedIndex];
+                    allContacts.Remove(item);
+                    SaveContacts(allContacts);
+                    refreshList();
+                };
+
+                refreshList();
+                dlg.Controls.AddRange(new Control[] { lblSearch, txtSearch, btnAddCurrent, lst, btnLoadForm, btnAddBasket, btnUpdateSel, btnCopyLine, btnDelete, btnClose });
+                dlg.CancelButton = btnClose;
+                dlg.ShowDialog(this);
+            }
+        }
+
         private void BtnLoad3mf_Click(object sender, EventArgs e)
         {
             using (OpenFileDialog ofd = new OpenFileDialog())
             {
-                ofd.Title = "Ayarlarını Yüklemek İstediğiniz .3mf veya _bilgi.txt Dosyasını Seçin";
+                ofd.Title = "Ayarlarını veya Klipslerini Yüklemek İstediğiniz .3mf Dosyasını Seçin (Çoklu Seçim Destekli)";
                 ofd.Filter = "Güvercin Halkası Dosyaları (*.3mf;*_bilgi.txt;*.json)|*.3mf;*_bilgi.txt;*.json|Tüm Dosyalar (*.*)|*.*";
                 ofd.InitialDirectory = AppDomain.CurrentDomain.BaseDirectory;
-                if (ofd.ShowDialog() == DialogResult.OK)
+                ofd.Multiselect = true;
+                if (ofd.ShowDialog() == DialogResult.OK && ofd.FileNames != null && ofd.FileNames.Length > 0)
                 {
-                    ApplySettingsFromFile(ofd.FileName);
+                    if (ofd.FileNames.Length == 1)
+                    {
+                        ApplySettingsFromFile(ofd.FileNames[0]);
+                    }
+                    else
+                    {
+                        int fileCount;
+                        int added = ImportFilesIntoBasket(ofd.FileNames, out fileCount);
+                        MessageBox.Show(string.Format("{0} dosyadan toplam {1} kalem klips sepete eklendi!", fileCount, added),
+                            "Sepete Eklendi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
                 }
             }
+        }
+
+        private void BtnBasketAdd3mf_Click(object sender, EventArgs e)
+        {
+            using (OpenFileDialog ofd = new OpenFileDialog())
+            {
+                ofd.Title = "Sepete Eklemek İstediğiniz .3mf Dosyalarını Seçin (Çoklu Seçim Destekli)";
+                ofd.Filter = "3MF Dosyaları (*.3mf)|*.3mf|Tüm Dosyalar (*.*)|*.*";
+                ofd.InitialDirectory = AppDomain.CurrentDomain.BaseDirectory;
+                ofd.Multiselect = true;
+                if (ofd.ShowDialog() == DialogResult.OK && ofd.FileNames != null && ofd.FileNames.Length > 0)
+                {
+                    int fileCount;
+                    int added = ImportFilesIntoBasket(ofd.FileNames, out fileCount);
+                    if (added > 0)
+                    {
+                        MessageBox.Show(string.Format("{0} dosyadan toplam {1} kalem klips sepete eklendi!", fileCount, added),
+                            "Sepete Eklendi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    }
+                }
+            }
+        }
+
+        private int ImportFilesIntoBasket(string[] paths, out int loadedFiles)
+        {
+            loadedFiles = 0;
+            int totalAdded = 0;
+            bool anyFontExtracted = false;
+            foreach (string path in paths)
+            {
+                if (string.IsNullOrEmpty(path) || !File.Exists(path)) continue;
+                string bData = Read3mfBasketAndFonts(path, ref anyFontExtracted);
+                List<BasketItem> fileItems = !string.IsNullOrEmpty(bData) ? DeserializeBasketItems(bData) : null;
+                if (fileItems == null || fileItems.Count == 0)
+                {
+                    RingConfig cfg = RingConfig.LoadFrom3mf(path);
+                    fileItems = ExtractBasketItemsFromModelSettings(path, cfg);
+                    if ((fileItems == null || fileItems.Count == 0) && cfg != null)
+                        fileItems = new List<BasketItem> { BasketItemFromConfig(cfg) };
+                }
+                if (fileItems != null && fileItems.Count > 0)
+                {
+                    basketItems.AddRange(fileItems);
+                    totalAdded += fileItems.Count;
+                    loadedFiles++;
+                }
+            }
+            if (anyFontExtracted)
+            {
+                RefreshFontLists();
+                AppendLog("3MF içindeki gömülü özel fontlar yerel 'Fonts' klasörüne aktarıldı.");
+            }
+            if (totalAdded > 0)
+            {
+                RefreshBasketUi(basketItems.Count - 1);
+                SetBasketDrawer(true);
+                AppendLog(string.Format("{0} dosyadan {1} kalem klips sepete eklendi.", loadedFiles, totalAdded));
+            }
+            return totalAdded;
+        }
+
+        private string Read3mfBasketAndFonts(string path, ref bool anyFontExtracted)
+        {
+            string loadedBasketData = null;
+            if (!path.EndsWith(".3mf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return null;
+            try
+            {
+                using (ZipArchive zip = ZipFile.OpenRead(path))
+                {
+                    var bEntry = zip.GetEntry("Metadata/pigeon_basket.txt");
+                    if (bEntry != null)
+                    {
+                        using (StreamReader sr = new StreamReader(bEntry.Open(), Encoding.UTF8))
+                            loadedBasketData = sr.ReadToEnd();
+                    }
+                    foreach (var entry in zip.Entries)
+                    {
+                        if (entry.FullName.StartsWith("Metadata/Fonts/", StringComparison.OrdinalIgnoreCase) &&
+                            (entry.Name.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase) || entry.Name.EndsWith(".otf", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            string dest = Path.Combine(FontManager.FontsDirectory, entry.Name);
+                            if (!File.Exists(dest))
+                            {
+                                entry.ExtractToFile(dest, true);
+                                anyFontExtracted = true;
+                            }
+                            FontManager.LoadFontFile(dest);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return loadedBasketData;
+        }
+
+        private List<BasketItem> ExtractBasketItemsFromModelSettings(string path, RingConfig baseCfg)
+        {
+            var result = new List<BasketItem>();
+            if (string.IsNullOrEmpty(path) || !path.EndsWith(".3mf", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
+                return result;
+            try
+            {
+                using (ZipArchive zip = ZipFile.OpenRead(path))
+                {
+                    var msEntry = zip.GetEntry("Metadata/model_settings.config");
+                    if (msEntry == null) return result;
+                    string msXml;
+                    using (var sr = new StreamReader(msEntry.Open(), Encoding.UTF8)) msXml = sr.ReadToEnd();
+
+                    List<string> palette = new List<string>();
+                    var projEntry = zip.GetEntry("Metadata/project_settings.config");
+                    if (projEntry != null)
+                    {
+                        string pJson;
+                        using (var sr = new StreamReader(projEntry.Open(), Encoding.UTF8)) pJson = sr.ReadToEnd();
+                        var mc = System.Text.RegularExpressions.Regex.Match(pJson, "\"filament_colour\"\\s*:\\s*\\[(.*?)\\]", System.Text.RegularExpressions.RegexOptions.Singleline);
+                        if (mc.Success)
+                        {
+                            foreach (System.Text.RegularExpressions.Match mh in System.Text.RegularExpressions.Regex.Matches(mc.Groups[1].Value, "\"(#[0-9A-Fa-f]{6})\""))
+                                palette.Add(mh.Groups[1].Value.ToUpperInvariant());
+                        }
+                    }
+                    Func<int, string> extColor = extIdx =>
+                    {
+                        int i = extIdx - 1;
+                        return (i >= 0 && i < palette.Count) ? palette[i] : "#18181B";
+                    };
+
+                    Dictionary<string, int> qtyByObjId = new Dictionary<string, int>(StringComparer.Ordinal);
+                    Dictionary<string, double> hByObjId = new Dictionary<string, double>(StringComparer.Ordinal);
+                    var mEntry = zip.GetEntry("3D/3dmodel.model");
+                    if (mEntry != null)
+                    {
+                        string mXml;
+                        using (var sr = new StreamReader(mEntry.Open(), Encoding.UTF8)) mXml = sr.ReadToEnd();
+                        var mDoc = System.Xml.Linq.XDocument.Parse(mXml);
+                        foreach (var itEl in mDoc.Descendants())
+                        {
+                            if (itEl.Name.LocalName != "item") continue;
+                            var oidAttr = itEl.Attribute("objectid");
+                            if (oidAttr == null) continue;
+                            string oid = oidAttr.Value;
+                            qtyByObjId[oid] = (qtyByObjId.ContainsKey(oid) ? qtyByObjId[oid] : 0) + 1;
+                            if (!hByObjId.ContainsKey(oid))
+                            {
+                                var trAttr = itEl.Attribute("transform");
+                                if (trAttr != null)
+                                {
+                                    var parts = trAttr.Value.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                                    double zs;
+                                    if (parts.Length >= 9 && double.TryParse(parts[8], NumberStyles.Any, CultureInfo.InvariantCulture, out zs))
+                                        hByObjId[oid] = NormalizeModelHeightMm(zs * 9.0);
+                                }
+                            }
+                        }
+                    }
+
+                    var xdoc = System.Xml.Linq.XDocument.Parse(msXml);
+                    var seqGroups = new Dictionary<string, BasketItem>(StringComparer.Ordinal);
+
+                    foreach (var obj in xdoc.Descendants("object"))
+                    {
+                        var idAttr = obj.Attribute("id");
+                        if (idAttr == null) continue;
+                        string oid = idAttr.Value;
+                        int qty = qtyByObjId.ContainsKey(oid) ? qtyByObjId[oid] : 1;
+                        double objH = hByObjId.ContainsKey(oid) ? hByObjId[oid] : (baseCfg != null ? NormalizeModelHeightMm(baseCfg.ModelHeightMm) : 9.00);
+
+                        string objName = "";
+                        foreach (var md in obj.Elements("metadata"))
+                        {
+                            if ((string)md.Attribute("key") == "name") { objName = (string)md.Attribute("value") ?? ""; break; }
+                        }
+
+                        bool hasCift = false, hasTextTop = false;
+                        int ringExt = 1, topExt = 2, botExt = 2;
+                        string seqLabel = null;
+                        foreach (var part in obj.Elements("part"))
+                        {
+                            string pName = "";
+                            int pExt = 1;
+                            foreach (var md in part.Elements("metadata"))
+                            {
+                                string k = (string)md.Attribute("key");
+                                string v = (string)md.Attribute("value") ?? "";
+                                if (k == "name") pName = v;
+                                else if (k == "extruder") int.TryParse(v, out pExt);
+                            }
+                            if (pName == "ring_cift_renk") { hasCift = true; ringExt = pExt; }
+                            else if (pName == "ring_whole") { ringExt = pExt; }
+                            else if (pName == "text_top") { hasTextTop = true; topExt = pExt; }
+                            else if (pName == "text_bot") { botExt = pExt; }
+                            else if (pName.StartsWith("text_", StringComparison.OrdinalIgnoreCase))
+                            {
+                                seqLabel = pName.Substring(5);
+                                topExt = pExt;
+                                botExt = pExt;
+                            }
+                        }
+                        if (!hasTextTop && seqLabel == null && !objName.StartsWith("Klips_", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        RingConfig cfgCopy = baseCfg ?? new RingConfig();
+                        string c1 = extColor(ringExt);
+                        string c2 = hasCift ? extColor(botExt == ringExt ? topExt : botExt) : extColor(topExt);
+                        string c3 = extColor(topExt);
+                        if (hasCift && topExt != botExt && (topExt == ringExt || botExt == ringExt))
+                            c3 = "CROSS";
+
+                        if (seqLabel != null)
+                        {
+                            string gKey = string.Format(CultureInfo.InvariantCulture, "{0}|{1}|{2}|{3}|{4:F2}", hasCift ? 1 : 0, c1, c2, c3, objH);
+                            BasketItem grp;
+                            if (!seqGroups.TryGetValue(gKey, out grp))
+                            {
+                                grp = BasketItemFromConfig(cfgCopy);
+                                grp.Mode = GeneratorMode.SiraliKlips;
+                                grp.ModelHeightMm = objH;
+                                grp.IsTwoColorBody = hasCift && objH > 5.0;
+                                grp.Color1Hex = c1;
+                                grp.Color2Hex = c2;
+                                grp.Color3Hex = c3;
+                                grp.ColorLabel = c1 + " / " + (c3 == "CROSS" ? "Çapraz" : c2);
+                                grp.Quantity = qty;
+                                grp.SeqCustomLabels = new List<string>();
+                                seqGroups[gKey] = grp;
+                                result.Add(grp);
+                            }
+                            if (!grp.SeqCustomLabels.Contains(seqLabel))
+                                grp.SeqCustomLabels.Add(seqLabel);
+                        }
+                        else
+                        {
+                            BasketItem it = BasketItemFromConfig(cfgCopy);
+                            it.Mode = (cfgCopy.Mode == GeneratorMode.MarkaTipi) ? GeneratorMode.MarkaTipi : GeneratorMode.IsimliKlips;
+                            it.ModelHeightMm = objH;
+                            it.IsTwoColorBody = hasCift && objH > 5.0;
+                            string cleanName = objName;
+                            if (cleanName.StartsWith("Klips_", StringComparison.OrdinalIgnoreCase)) cleanName = cleanName.Substring(6);
+                            if (cleanName.EndsWith("_Cift", StringComparison.OrdinalIgnoreCase)) cleanName = cleanName.Substring(0, cleanName.Length - 5);
+                            else if (cleanName.EndsWith("_Duz", StringComparison.OrdinalIgnoreCase)) cleanName = cleanName.Substring(0, cleanName.Length - 4);
+                            if (!string.IsNullOrWhiteSpace(cleanName)) it.TopText = cleanName.Trim();
+                            it.Color1Hex = c1;
+                            it.Color2Hex = c2;
+                            it.Color3Hex = c3;
+                            it.ColorLabel = c1 + " / " + (c3 == "CROSS" ? "Çapraz" : c2);
+                            it.Quantity = qty;
+                            result.Add(it);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return result;
         }
 
         private void BtnViewInfo_Click(object sender, EventArgs e)
@@ -10179,35 +12892,12 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
         private void ApplySettingsFromFile(string path)
         {
-            if (path.EndsWith(".3mf", StringComparison.OrdinalIgnoreCase) && File.Exists(path))
+            bool anyExtracted = false;
+            string loadedBasketData = Read3mfBasketAndFonts(path, ref anyExtracted);
+            if (anyExtracted)
             {
-                try
-                {
-                    using (ZipArchive zip = ZipFile.OpenRead(path))
-                    {
-                        bool anyExtracted = false;
-                        foreach (var entry in zip.Entries)
-                        {
-                            if (entry.FullName.StartsWith("Metadata/Fonts/", StringComparison.OrdinalIgnoreCase) &&
-                                (entry.Name.EndsWith(".ttf", StringComparison.OrdinalIgnoreCase) || entry.Name.EndsWith(".otf", StringComparison.OrdinalIgnoreCase)))
-                            {
-                                string dest = Path.Combine(FontManager.FontsDirectory, entry.Name);
-                                if (!File.Exists(dest))
-                                {
-                                    entry.ExtractToFile(dest, true);
-                                    anyExtracted = true;
-                                }
-                                FontManager.LoadFontFile(dest);
-                            }
-                        }
-                        if (anyExtracted)
-                        {
-                            RefreshFontLists();
-                            AppendLog("3MF içindeki gömülü özel fontlar yerel 'Fonts' klasörüne aktarıldı.");
-                        }
-                    }
-                }
-                catch { }
+                RefreshFontLists();
+                AppendLog("3MF içindeki gömülü özel fontlar yerel 'Fonts' klasörüne aktarıldı.");
             }
 
             RingConfig cfg = RingConfig.LoadFrom3mf(path);
@@ -10222,19 +12912,52 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             {
                 lastGeneratedPath = path;
             }
+            int loadedBasketCount = 0;
+            bool appendedToBasket = false;
+            List<BasketItem> bItems = !string.IsNullOrEmpty(loadedBasketData) ? DeserializeBasketItems(loadedBasketData) : null;
+            if ((bItems == null || bItems.Count == 0) && path.EndsWith(".3mf", StringComparison.OrdinalIgnoreCase))
+            {
+                bItems = ExtractBasketItemsFromModelSettings(path, cfg);
+                if ((bItems == null || bItems.Count == 0) && basketItems.Count > 0)
+                    bItems = new List<BasketItem> { BasketItemFromConfig(cfg) };
+            }
+            if (bItems != null && bItems.Count > 0)
+            {
+                bool shouldAdd = true;
+                if (basketItems.Count > 0)
+                {
+                    DialogResult dr = MessageBox.Show(
+                        string.Format("Sepette zaten {0} kalem var.\n\n• Evet: '{1}' içindeki {2} kalemi mevcut sepete EKLE\n• Hayır: Mevcut sepeti temizleyip bununla DEĞİŞTİR\n• İptal: Sepete dokunma (yalnızca form ayarlarını yükle)",
+                            basketItems.Count, Path.GetFileName(path), bItems.Count),
+                        "Sepete Yükleme Seçeneği", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question);
+                    if (dr == DialogResult.Cancel) shouldAdd = false;
+                    else if (dr == DialogResult.No) basketItems.Clear();
+                    else appendedToBasket = true;
+                }
+                if (shouldAdd)
+                {
+                    basketItems.AddRange(bItems);
+                    RefreshBasketUi(basketItems.Count - 1);
+                    SetBasketDrawer(true);
+                    loadedBasketCount = bItems.Count;
+                }
+            }
             AppendLog(string.Format("Ayarlar '{0}' dosyasından başarıyla yüklendi.", Path.GetFileName(path)));
-            MessageBox.Show(string.Format("'{0}' dosyasının ayarları başarıyla yüklendi!\n\nMod: {1}\nÜst/İsim: {2}\nAlt/Tel: {3}\nMalzeme: {4}",
-                Path.GetFileName(path), cfg.Mode, cfg.TopText, cfg.BotText, cfg.Material),
-                "Ayarlar Yüklendi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            string loadMsg = loadedBasketCount > 0
+                ? string.Format("'{0}' dosyasından {1} kalemlik baskı sepeti {2}!\n\nMalzeme: {3} · Katman: {4:0.00} mm",
+                    Path.GetFileName(path), loadedBasketCount, appendedToBasket ? "mevcut sepete eklendi" : "yüklendi", cfg.Material, cfg.SeqLayerHeight)
+                : string.Format("'{0}' dosyasının ayarları başarıyla yüklendi!\n\nMod: {1}\nÜst/İsim: {2}\nAlt/Tel: {3}\nMalzeme: {4}",
+                    Path.GetFileName(path), cfg.Mode, cfg.TopText, cfg.BotText, cfg.Material);
+            MessageBox.Show(loadMsg, "Ayarlar Yüklendi", MessageBoxButtons.OK, MessageBoxIcon.Information);
         }
 
-        private void ApplyConfigToUI(RingConfig cfg)
+        private void ApplyConfigToUI(RingConfig cfg, bool preserveColors = false)
         {
             if (cfg == null) return;
             SetMode(cfg.Mode);
 
-            if (!string.IsNullOrEmpty(cfg.TopText)) txtTopText.Text = cfg.TopText;
-            if (!string.IsNullOrEmpty(cfg.BotText)) txtBotText.Text = cfg.BotText;
+            if (cfg.TopText != null) txtTopText.Text = cfg.TopText;
+            if (cfg.BotText != null) txtBotText.Text = cfg.BotText;
 
             // Üst Yazı Ayarları
             if (cfg.TextHeightTopMm >= (double)numTextHeightTop.Minimum && cfg.TextHeightTopMm <= (double)numTextHeightTop.Maximum)
@@ -10270,7 +12993,6 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 numSeqGap.Value = (decimal)cfg.SeqCharGapMm;
             if (cfg.SeqWidthScale >= (double)numSeqWidth.Minimum && cfg.SeqWidthScale <= (double)numSeqWidth.Maximum)
                 numSeqWidth.Value = (decimal)cfg.SeqWidthScale;
-            SetSelectedSeqLayerHeight(cfg.SeqLayerHeight);
 
             // Kabartma & Gömülme
             if (chkSoftG != null)
@@ -10284,9 +13006,11 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
 
             if (!string.IsNullOrEmpty(cfg.Material))
             {
-                int idx = cmbMaterial.FindStringExact(cfg.Material);
+                string matMatch = IsPlaPlusMaterial(cfg.Material) ? "PLA (3 Duvar)" : cfg.Material;
+                int idx = cmbMaterial.FindStringExact(matMatch);
                 if (idx >= 0) cmbMaterial.SelectedIndex = idx;
             }
+            SetSelectedLayerHeight(cfg.SeqLayerHeight);
 
             if (rbSpeedSlow != null && rbSpeedFast != null)
             {
@@ -10300,19 +13024,52 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             SelectFontInCombo(cmbFontBot, cfg.FontBot);
             SelectFontInCombo(cmbSeqFont, cfg.SeqFont);
 
-            if (!string.IsNullOrEmpty(cfg.Color1Hex) && !string.IsNullOrEmpty(cfg.Color2Hex))
+            SetSelectedModelHeightMm(cfg.ModelHeightMm);
+
+            if (!preserveColors && !string.IsNullOrEmpty(cfg.FlatBgColorHex))
+            {
+                try
+                {
+                    Color fBg = ColorTranslator.FromHtml(cfg.FlatBgColorHex);
+                    Color fTxt = ColorTranslator.FromHtml(!string.IsNullOrEmpty(cfg.FlatTextColorHex) ? cfg.FlatTextColorHex : cfg.Color2Hex);
+                    Color dBot = ColorTranslator.FromHtml(!string.IsNullOrEmpty(cfg.DualBotColorHex) ? cfg.DualBotColorHex : cfg.Color1Hex);
+                    Color dTop = ColorTranslator.FromHtml(!string.IsNullOrEmpty(cfg.DualTopColorHex) ? cfg.DualTopColorHex : cfg.Color2Hex);
+                    bool crossFlag = string.IsNullOrEmpty(cfg.DualTextColorHex) || string.Equals(cfg.DualTextColorHex, "CROSS", StringComparison.OrdinalIgnoreCase);
+                    if (!crossFlag && string.Equals(cfg.DualTextColorHex, "#18181B", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool[] scChk; Color[] scCols; string[] scNames;
+                        LoadPrinterSlotsData(out scChk, out scCols, out scNames);
+                        bool hasBlackSlot = false;
+                        for (int si = 0; si < scCols.Length; si++)
+                        {
+                            if (string.Equals(ColorToHex(scCols[si]), "#18181B", StringComparison.OrdinalIgnoreCase) ||
+                                (scCols[si].R < 35 && scCols[si].G < 35 && scCols[si].B < 35))
+                            {
+                                hasBlackSlot = true;
+                                break;
+                            }
+                        }
+                        if (!hasBlackSlot) crossFlag = true;
+                    }
+                    Color dTxt = (!crossFlag && !string.IsNullOrEmpty(cfg.DualTextColorHex)) ? ColorTranslator.FromHtml(cfg.DualTextColorHex) : ColorTranslator.FromHtml(cfg.Color2Hex);
+                    isDualTextCross = crossFlag;
+                    SetColors(fBg, fTxt, dBot, dTop, dTxt, true);
+                }
+                catch { }
+            }
+            else if (!preserveColors && !string.IsNullOrEmpty(cfg.Color1Hex) && !string.IsNullOrEmpty(cfg.Color2Hex))
             {
                 try
                 {
                     Color c1 = ColorTranslator.FromHtml(cfg.Color1Hex);
                     Color c2 = ColorTranslator.FromHtml(cfg.Color2Hex);
-                    SetColors(c1, c2, true);
+                    SetColors(c1, c2, c1, c2, c2, true);
                 }
                 catch { }
             }
 
-            UpdateSeqTotal();
-            UpdateFontPreview();
+            if (chkNoBrim != null) chkNoBrim.Checked = cfg.NoBrim || (!string.IsNullOrEmpty(cfg.Material) && cfg.Material.StartsWith("PETG", StringComparison.OrdinalIgnoreCase));
+            UpdateHeightDependentUI();
         }
 
         private void SelectFontInCombo(ComboBox cmb, string fontName)
@@ -10363,42 +13120,49 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             cfg.SeqStretch = (double)numSeqStretch.Value;
             cfg.SeqCharGapMm = (double)numSeqGap.Value;
             cfg.SeqWidthScale = (double)numSeqWidth.Value;
-            cfg.SeqLayerHeight = GetSelectedSeqLayerHeight();
+            cfg.SeqLayerHeight = GetSelectedLayerHeight();
 
             cfg.EmbossMm = (double)numEmboss.Value;
             cfg.EmbedMm = (double)numEmbed.Value;
             if (numChamfer != null) cfg.OverhangChamferDeg = (double)numChamfer.Value;
+            cfg.ModelHeightMm = GetSelectedModelHeightMm();
             cfg.UseSoftG = (chkSoftG != null && chkSoftG.Checked);
             cfg.Material = cmbMaterial.SelectedItem != null ? cmbMaterial.SelectedItem.ToString() : "PLA";
+            cfg.NoBrim = (chkNoBrim != null && chkNoBrim.Checked);
             cfg.SpeedProfile = (rbSpeedSlow != null && rbSpeedSlow.Checked) ? "slow" : "fast";
-            cfg.Color1Hex = ColorToHex(currentColor1);
-            cfg.Color2Hex = ColorToHex(currentColor2);
+            cfg.Color1Hex = ColorToHex(dualBotColor);
+            cfg.Color2Hex = ColorToHex(dualTopColor);
+            cfg.FlatBgColorHex = ColorToHex(flatBgColor);
+            cfg.FlatTextColorHex = ColorToHex(flatTextColor);
+            cfg.DualBotColorHex = ColorToHex(dualBotColor);
+            cfg.DualTopColorHex = ColorToHex(dualTopColor);
+            cfg.DualTextColorHex = isDualTextCross ? "CROSS" : ColorToHex(dualTextColor);
             cfg.CreatedDate = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
             return cfg;
         }
 
-        private double GetSelectedSeqLayerHeight()
+        private double GetSelectedLayerHeight()
         {
-            if (cmbSeqLayerHeight == null || cmbSeqLayerHeight.SelectedItem == null) return 0.12;
-            string s = cmbSeqLayerHeight.SelectedItem.ToString();
+            if (cmbLayerHeight == null || cmbLayerHeight.SelectedItem == null) return 0.12;
+            string s = cmbLayerHeight.SelectedItem.ToString();
             if (s.StartsWith("0.16")) return 0.16;
             if (s.StartsWith("0.20")) return 0.20;
             return 0.12;
         }
 
-        private void SetSelectedSeqLayerHeight(double lh)
+        private void SetSelectedLayerHeight(double lh)
         {
-            if (cmbSeqLayerHeight == null || cmbSeqLayerHeight.Items.Count < 3) return;
-            if (lh >= 0.18) cmbSeqLayerHeight.SelectedIndex = 2;
-            else if (lh >= 0.14) cmbSeqLayerHeight.SelectedIndex = 1;
-            else cmbSeqLayerHeight.SelectedIndex = 0;
+            if (cmbLayerHeight == null || cmbLayerHeight.Items.Count < 3) return;
+            if (lh >= 0.18) cmbLayerHeight.SelectedIndex = 2;
+            else if (lh >= 0.14) cmbLayerHeight.SelectedIndex = 1;
+            else cmbLayerHeight.SelectedIndex = 0;
         }
 
         private void SaveLastSettings()
         {
             try
             {
-                string path = Path.Combine(GetAppDataDir(), "last_settings.json");
+                string path = Path.Combine(GetUserSettingsDir(), "last_settings.json");
                 RingConfig cfg = GetCurrentConfig();
                 File.WriteAllText(path, cfg.ToJson(), Encoding.UTF8);
             }
@@ -10409,7 +13173,7 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
         {
             try
             {
-                string path = Path.Combine(GetAppDataDir(), "last_settings.json");
+                string path = Path.Combine(GetUserSettingsDir(), "last_settings.json");
                 if (File.Exists(path))
                 {
                     string json = File.ReadAllText(path, Encoding.UTF8);
@@ -10452,6 +13216,10 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             string material = "PLA";
             string c1 = "#1A4FD8";
             string c2 = "#FFFFFF";
+            string flatBgHex = null;
+            string flatTextHex = null;
+            string dualTextHex = null;
+            double modelHeightMm = 9.00;
             double stretchTop = 100.0;
             double stretchBot = 100.0;
             bool isMarka = false;
@@ -10463,10 +13231,6 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
             bool seqGender = true;
             double seqH = 7.00;
             double seqLayer = 0.12;
-            bool cliSpread = false;
-            string batchNames = null, batchFil = "#1A4FD8,#FFFFFF,#D80000,#FFE600", batchCombos = "1-2x1";
-            int batchPerPlate = 40;
-            string batchNums = null;
             for (int i = 1; i < args.Length; i++)
             {
                 if (args[i] == "--top" && i + 1 < args.Length) top = args[++i];
@@ -10475,64 +13239,41 @@ private static List<PointF> CleanContour(List<PointF> pts, double tol)
                 else if (args[i] == "--out" && i + 1 < args.Length) outP = args[++i];
                 else if (args[i] == "--font" && i + 1 < args.Length) { fontTop = args[++i]; fontBot = fontTop; }
                 else if (args[i] == "--height" && i + 1 < args.Length) { textHTop = double.Parse(args[++i], CultureInfo.InvariantCulture); textHBot = textHTop; }
+                else if (args[i] == "--seq-height" && i + 1 < args.Length) seqH = double.Parse(args[++i], CultureInfo.InvariantCulture);
+                else if (args[i] == "--model-height" && i + 1 < args.Length) modelHeightMm = double.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (args[i] == "--emboss" && i + 1 < args.Length) emboss = double.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (args[i] == "--gap" && i + 1 < args.Length) { gapTop = double.Parse(args[++i], CultureInfo.InvariantCulture); gapBot = gapTop; }
                 else if (args[i] == "--mat" && i + 1 < args.Length) material = args[++i];
+                else if (args[i] == "--speed" && i + 1 < args.Length) speed = args[++i];
                 else if (args[i] == "--layer" && i + 1 < args.Length) seqLayer = double.Parse(args[++i], CultureInfo.InvariantCulture);
+                else if (args[i] == "--c1" && i + 1 < args.Length) c1 = args[++i];
+                else if (args[i] == "--c2" && i + 1 < args.Length) c2 = args[++i];
+                else if (args[i] == "--flat-bg" && i + 1 < args.Length) flatBgHex = args[++i];
+                else if (args[i] == "--flat-text" && i + 1 < args.Length) flatTextHex = args[++i];
+                else if (args[i] == "--dual-bot" && i + 1 < args.Length) c1 = args[++i];
+                else if (args[i] == "--dual-top" && i + 1 < args.Length) c2 = args[++i];
+                else if (args[i] == "--dual-text" && i + 1 < args.Length) dualTextHex = args[++i];
                 else if (args[i] == "--marka") isMarka = true;
-                else if (args[i] == "--spread") cliSpread = true;
-                else if (args[i] == "--names" && i + 1 < args.Length) batchNames = args[++i];
-                else if (args[i] == "--nums" && i + 1 < args.Length) batchNums = args[++i];
-                else if (args[i] == "--fil" && i + 1 < args.Length) batchFil = args[++i];
-                else if (args[i] == "--combos" && i + 1 < args.Length) batchCombos = args[++i];
-                else if (args[i] == "--perplate" && i + 1 < args.Length) batchPerPlate = int.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (args[i] == "--seq") isSeq = true;
                 else if (args[i] == "--end" && i + 1 < args.Length) seqEnd = int.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (args[i] == "--chamfer" && i + 1 < args.Length) DefaultOverhangChamferDeg = double.Parse(args[++i], CultureInfo.InvariantCulture);
             }
 
             bool ok;
-            if (batchNames != null || batchNums != null)
-            {
-                // --names "ÜST|ALT;ÜST|ALT"  --fil "#hex,#hex,#hex,#hex"  --combos "1-2x10,3-4x5" (koyu-açık x adet)
-                List<string[]> nl = new List<string[]>();
-                foreach (string part in (batchNames ?? "").Split(';'))
-                {
-                    string[] tb = part.Split('|');
-                    if (tb.Length >= 2 && tb[0].Trim().Length > 0) nl.Add(new[] { ProcessTextWithSoftG(tb[0].Trim(), useSoftG), ProcessTextWithSoftG(tb[1].Trim(), useSoftG) });
-                    else if (tb.Length == 1 && tb[0].Trim().Length > 0) nl.Add(new[] { tb[0].Trim() });
-                }
-                if (batchNums != null)
-                {
-                    // --nums "1-10" -> 01..10 numara klipsleri (Sıralı ayarlarıyla)
-                    string[] se = batchNums.Split('-');
-                    foreach (string lbl in BuildLabels(int.Parse(se[0]), int.Parse(se[1]), false)) nl.Add(new[] { lbl });
-                }
-                List<int[]> cl = new List<int[]>();
-                foreach (string part in batchCombos.Split(','))
-                {
-                    string[] dq = part.Split('x');
-                    string[] dl = dq[0].Split('-');
-                    cl.Add(new[] { int.Parse(dl[0]), int.Parse(dl[1]), dq.Length > 1 ? int.Parse(dq[1]) : 1 });
-                }
-                Console.WriteLine("[CLI] Toplu Başlatılıyor: " + nl.Count + " isim, " + cl.Count + " renk çifti");
-                ok = ExecuteBatchGeneration(bak, outP, nl, cl, batchFil.Split(','), emboss, embed, fontTop, fontBot,
-                    textHTop, textHBot, gapTop, gapBot, scaleTop, scaleBot, stretchTop, stretchBot, useSoftG,
-                    s => Console.WriteLine(s), material, speed, cliSpread, batchPerPlate,
-                    fontTop, seqH, gapTop, scaleTop, 100.0);
-            }
-            else if (isSeq)
+            if (isSeq)
             {
                 Console.WriteLine("[CLI] Sıralı Başlatılıyor: " + seqStart + ".." + seqEnd);
                 ok = ExecuteSequentialGeneration(bak, outP, seqStart, seqEnd, seqGender, seqH, emboss, embed,
-                    fontTop, gapTop, scaleTop, s => Console.WriteLine(s), material, c1, c2, "#FFFFFF", 100.0, speed, seqLayer, cliSpread);
+                    fontTop, gapTop, scaleTop, s => Console.WriteLine(s), material, c1, c2, dualTextHex ?? "#FFFFFF", 100.0, speed, seqLayer,
+                    false, null, modelHeightMm, flatBgHex, flatTextHex, dualTextHex);
             }
             else
             {
                 Console.WriteLine("[CLI] Başlatılıyor: " + top + " / " + bot);
                 ok = ExecuteGeneration(top, bot, bak, outP, emboss, embed, fontTop, fontBot,
                     textHTop, textHBot, gapTop, gapBot, scaleTop, scaleBot, s => Console.WriteLine(s),
-                    material, c1, c2, stretchTop, stretchBot, isMarka, speed, useSoftG, cliSpread);
+                    material, c1, c2, stretchTop, stretchBot, isMarka, speed, useSoftG, false, false,
+                    modelHeightMm, flatBgHex, flatTextHex, dualTextHex);
             }
             Console.WriteLine("[CLI] Sonuç: " + (ok ? "BAŞARILI" : "BAŞARISIZ"));
             return;
